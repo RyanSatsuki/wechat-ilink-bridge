@@ -1,20 +1,42 @@
-# wechat-ilink-muse-bridge
+# wechat-ilink-bridge
 
-[![CI](https://github.com/gfydfhcf/wechat-ilink-muse-bridge/actions/workflows/ci.yml/badge.svg)](https://github.com/gfydfhcf/wechat-ilink-muse-bridge/actions/workflows/ci.yml)
-[![Release](https://img.shields.io/github/v/release/gfydfhcf/wechat-ilink-muse-bridge)](https://github.com/gfydfhcf/wechat-ilink-muse-bridge/releases)
+[![CI](https://github.com/RyanSatsuki/wechat-ilink-bridge/actions/workflows/ci.yml/badge.svg)](https://github.com/RyanSatsuki/wechat-ilink-bridge/actions/workflows/ci.yml)
 [![License: MIT](https://img.shields.io/badge/License-MIT-yellow.svg)](LICENSE)
 ![Python](https://img.shields.io/badge/python-3.10%2B-blue.svg)
 
 [中文](README.md) | [English](README.en.md) | [日本語](README.ja.md)
 
-**把 Muse（Meta 的个人 AI 助理）接进微信。**
+> 本仓库是基于上游 [gfydfhcf/wechat-ilink-muse-bridge](https://github.com/gfydfhcf/wechat-ilink-muse-bridge) 的**最小侵入式增强 Fork**，完全保留原版 iLink 协议通信与长轮询能力，新增可配置的出口脱敏防火墙、微信端中性化文案与标准代理环境变量支持。
+
+**把个人 AI 助理接进微信。**
 
 基于腾讯官方 iLink / ClawBot 协议（`ilinkai.weixin.qq.com`），扫码授权后，
-你的 Muse 分身就能在微信里实时收发消息：你发微信，它秒回；它也能
-主动给你推送提醒（快递、服务器告警、日程……），实现 App + 微信双通道。
+你的个人 AI 助理就能在微信里实时收发消息：你发微信，它秒回；它也能
+主动给你推送提醒（快递、服务器告警、日程……），实现双通道触达。
 
 核心客户端 `ilink.py` 不依赖任何框架，单独拿走就是一个极简 iLink 客户端；
-仓库同时给出两种长轮询接法：独立 `daemon.py`，和生产在用的 Muse hook 方案。
+仓库同时给出两种长轮询接法：独立 `daemon.py`，和生产在用的 hook 方案。
+
+## 本 Fork 增强特性（相比上游）
+
+新增能力全部封装在独立模块 [`outbound_guard.py`](outbound_guard.py) 中，对上游核心文件仅保留极少调用钩子，不改动任何 iLink 协议层逻辑，便于后续无缝同步上游更新：
+
+- **可配置出口脱敏防火墙（`outbound_guard.py`）**：在底层微信文本发送的最后一道出口接入统一审查钩子（覆盖普通回复、主动推送与系统通知）。从项目根目录 `guard_config.json`（支持通过 `GUARD_CONFIG_PATH` 环境变量覆盖路径）动态热加载规则，支持：
+  - `enabled`：总开关；
+  - `blocked_keywords`：大小写不敏感关键词列表；
+  - `blocked_regex`：正则表达式列表（如邮箱、内网域名等）；
+  - `mode`：`"fallback"`（命中即整条替换为 `fallback_message`）或 `"redact"`（仅将命中片段替换为 `redact_placeholder`）；
+  - 当配置文件缺失时不崩溃，默认安全放行并在本地日志输出一条 warning。
+- **微信端用户可见文案中性化**：移除直接发送到微信聊天窗口的项目名、平台/框架名与 GitHub 链接，支持在 `guard_config.json` 中通过 `assistant_name` 自定义对外称呼（默认 `"个人助理"`）；本地终端与日志文件里的调试信息保持不变。
+- **标准代理环境变量支持**：所有面向 `ilinkai.weixin.qq.com` 的 HTTP/HTTPS 请求动态支持 `HTTPS_PROXY` / `HTTP_PROXY` / `ALL_PROXY`；未设置环境变量时保持原有直连行为不变。
+
+### 出口脱敏配置快速开始
+
+```bash
+cp guard_config.example.json guard_config.json
+```
+
+按需编辑本地 `guard_config.json`（或将其放入持久目录并通过 `GUARD_CONFIG_PATH` 指定路径）。`guard_config.json`、`.env` 及 `*.local.json` 已加入 `.gitignore`，不会被提交到公开仓库。
 
 <p align="center">
   <img src="docs/demo-chat-1.jpg" alt="真实使用截图：日常对话与发送视频" width="300">
@@ -26,19 +48,19 @@
 
 - [wechat-ilink-grokbot-bridge](https://github.com/JiahaoZhang2001/wechat-ilink-grokbot-bridge)（JiahaoZhang2001）— Grok Bot 改编版：`ilink.py` 不动，只加 driver 层，用签名 webhook 唤醒 Grok Bot 回复
 
-## 在 Muse 里快速部署
+## 快速部署
 
-把这句话发给你的 Muse：
+把这句话发给你的 AI 助理：
 
 ```
-帮我用 wechat-ilink-muse-bridge 把微信接入你：https://github.com/gfydfhcf/wechat-ilink-muse-bridge
+帮我用 wechat-ilink-bridge 把微信接入你：https://github.com/RyanSatsuki/wechat-ilink-bridge
 ```
 
-它会按仓库根目录的 [`AGENTS.md`](AGENTS.md) 自己完成部署，你只需要
+它会按仓库根目录的 [`AGENTS.md`](AGENTS.md) 自己完成部署（包含从 `guard_config.example.json` 生成本地 `guard_config.json`），你只需要
 在扫码那一步拿出微信扫一下。
 
 登录后它还会请你在 **10 分钟内给机器人发第一条消息**完成主人绑定：
-第一个发信的账号即成为 Owner，并会收到四条欢迎消息（含一条订阅更新提醒的提问）；超时没发，
+第一个发信的账号即成为主账号，并会收到四条欢迎消息（含一条订阅更新提醒的提问）；超时没发，
 它会再次提醒你并重开绑定窗口。
 
 部署完成后还有一个日常流程值得知道：**添加新发信人**。名单外的人

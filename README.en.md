@@ -1,23 +1,39 @@
-# wechat-ilink-muse-bridge
+# wechat-ilink-bridge
 
-[![CI](https://github.com/gfydfhcf/wechat-ilink-muse-bridge/actions/workflows/ci.yml/badge.svg)](https://github.com/gfydfhcf/wechat-ilink-muse-bridge/actions/workflows/ci.yml)
-[![Release](https://img.shields.io/github/v/release/gfydfhcf/wechat-ilink-muse-bridge)](https://github.com/gfydfhcf/wechat-ilink-muse-bridge/releases)
+[![CI](https://github.com/RyanSatsuki/wechat-ilink-bridge/actions/workflows/ci.yml/badge.svg)](https://github.com/RyanSatsuki/wechat-ilink-bridge/actions/workflows/ci.yml)
 [![License: MIT](https://img.shields.io/badge/License-MIT-yellow.svg)](LICENSE)
 ![Python](https://img.shields.io/badge/python-3.10%2B-blue.svg)
 
 [中文](README.md) | [English](README.en.md) | [日本語](README.ja.md)
 
-**Bring Muse (Meta's personal AI assistant) into WeChat.**
+> This repository is a **minimally intrusive enhanced fork** of [gfydfhcf/wechat-ilink-muse-bridge](https://github.com/gfydfhcf/wechat-ilink-muse-bridge). It keeps the upstream iLink protocol and long-polling engine intact while adding a configurable outbound sanitization guard, neutralized WeChat-facing copy, and standard proxy environment variable support.
+
+**Bring your personal AI assistant into WeChat.**
 
 Built on Tencent's official iLink / ClawBot protocol (`ilinkai.weixin.qq.com`).
-After a one-time QR-code authorization, your Muse can chat with you inside
+After a one-time QR-code authorization, your personal AI assistant can chat with you inside
 WeChat in real time: you message, it replies in seconds — and it can also
-push you proactive notifications (deliveries, server alerts, reminders...),
-giving you a dual channel of app + WeChat.
+push you proactive notifications (deliveries, server alerts, reminders...).
 
 The core client `ilink.py` is framework-free — lift it out on its own and you
 have a minimal iLink client. The repo also ships two long-polling drivers:
-a standalone `daemon.py`, and the Muse hook setup used in production.
+a standalone `daemon.py`, and the hook setup used in production.
+
+## Fork Enhancements (vs. Upstream)
+
+All enhancements are isolated in [`outbound_guard.py`](outbound_guard.py) with minimal hook lines in upstream files and zero changes to the iLink wire protocol, keeping future upstream merges clean:
+
+- **Configurable Outbound Guard (`outbound_guard.py`)**: Hooks into the last-mile WeChat text send paths (replies, proactive pushes, and notifications). Dynamically loads rules from `guard_config.json` (overridable via `GUARD_CONFIG_PATH`), supporting `enabled`, case-insensitive `blocked_keywords`, `blocked_regex`, and both `"fallback"` (replace entire message with `fallback_message`) and `"redact"` (replace matched spans with `redact_placeholder`) modes. Missing config files never crash — messages pass through with a local warning log.
+- **Neutralized WeChat-Facing Copy**: Removes project names, platform/framework identifiers, and GitHub URLs from messages sent directly into WeChat chat windows, with a configurable `assistant_name` in `guard_config.json` (default `"个人助理"`). Local terminal and log diagnostics remain untouched.
+- **Standard Proxy Environment Support**: Dynamically honors `HTTPS_PROXY`, `HTTP_PROXY`, and `ALL_PROXY` for HTTP/HTTPS requests to `ilinkai.weixin.qq.com`, preserving direct connections when unset.
+
+### Quick Setup for Outbound Guard
+
+```bash
+cp guard_config.example.json guard_config.json
+```
+
+Edit `guard_config.json` (or store it in a persistent directory and set `GUARD_CONFIG_PATH`). `guard_config.json`, `.env`, and `*.local.json` are listed in `.gitignore`.
 
 <p align="center">
   <img src="docs/demo-chat-1.jpg" alt="Real usage: daily chat and video sending" width="300">
@@ -29,19 +45,19 @@ a standalone `daemon.py`, and the Muse hook setup used in production.
 
 - [wechat-ilink-grokbot-bridge](https://github.com/JiahaoZhang2001/wechat-ilink-grokbot-bridge) (JiahaoZhang2001) — a Grok Bot adaptation: `ilink.py` untouched, only a driver layer added, waking Grok Bot with signed webhooks
 
-## Quick deploy inside Muse
+## Quick deploy
 
-Send this sentence to your Muse:
+Send this sentence to your AI assistant:
 
 ```
-Use wechat-ilink-muse-bridge to connect WeChat to you: https://github.com/gfydfhcf/wechat-ilink-muse-bridge
+Use wechat-ilink-bridge to connect WeChat to you: https://github.com/RyanSatsuki/wechat-ilink-bridge
 ```
 
 It will deploy everything itself by following [`AGENTS.md`](AGENTS.md) in the
-repo root — you only need to pick up WeChat once, at the QR-scan step.
+repo root (including copying `guard_config.example.json` to `guard_config.json`) — you only need to pick up WeChat once, at the QR-scan step.
 
 After login it will ask you to **send the bot a first message within 10
-minutes** to bind the owner: the first sender becomes the Owner and
+minutes** to bind the owner: the first sender becomes the primary account and
 receives a four-part welcome (the fourth asks about subscribing to
 release reminders); if nobody messages in time, it reminds
 you again and reopens the binding window.
