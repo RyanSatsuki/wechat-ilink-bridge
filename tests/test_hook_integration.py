@@ -32,7 +32,7 @@ import tempfile
 import unittest
 
 ROOT = os.path.join(os.path.dirname(os.path.abspath(__file__)), "..")
-SCRIPT_SRC = os.path.join(ROOT, "examples", "muse-hook", "ilink-watch.sh")
+SCRIPT_SRC = os.path.join(ROOT, "examples", "hook", "ilink-watch.sh")
 
 RUNTIME_STUB = """# Test stub for the Muse hook runtime library (the script sources it).
 log() { echo "LOG $*" >> "$TRACE_CALLS"; }
@@ -228,7 +228,7 @@ class HookIntegrationTest(unittest.TestCase):
         self.write_warm()
         calls = self.run_hook()
         self.assertNotIn("WAKE", calls)
-        self.assertIn("warm worker on duty", calls)
+        self.assertIn("warm consumer on duty", calls)
 
     def test_stale_warm_marker_rearms_wake(self):
         # Heartbeat older than 45s = the warm worker died; the script

@@ -23,7 +23,7 @@ import time
 import unittest
 
 ROOT = os.path.join(os.path.dirname(os.path.abspath(__file__)), "..")
-HELPER = os.path.join(ROOT, "examples", "muse-hook", "ilink-warm-wait.sh")
+HELPER = os.path.join(ROOT, "examples", "hook", "ilink-warm-wait.sh")
 
 
 @unittest.skipUnless(shutil.which("jq") and shutil.which("bash"),

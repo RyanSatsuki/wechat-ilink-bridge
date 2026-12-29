@@ -98,6 +98,10 @@ class MediaDeferredTest(unittest.TestCase):
             json.dump({"bot_token": "tok", "cursor": "BUF-1"}, f)
         with open(os.path.join(DATA_DIR, "owner.json"), "w") as f:
             json.dump({"owner_id": "u1"}, f)
+        ilink.CONFIG["text_only"] = False
+        ilink.CONFIG["media_download_enabled"] = True
+        ilink.CONFIG["quote_cache_enabled"] = True
+        self.addCleanup(ilink.reload_config, None)
         self._orig_api = ilink.api
         self._orig_dl = ilink.download_media_item
         ilink.api = fake_api

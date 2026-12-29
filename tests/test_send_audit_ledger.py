@@ -31,6 +31,9 @@ import ilink  # noqa: E402
 
 
 def _pin_paths(testcase):
+    ilink.CONFIG["enforce_outbound_allowlist"] = False
+    ilink.CONFIG["text_only"] = False
+    testcase.addCleanup(ilink.reload_config, None)
     ilink.BRIDGE = DATA_DIR
     ilink.SESSION_FILE = os.path.join(DATA_DIR, "session.json")
     ilink.CONTACTS_FILE = os.path.join(DATA_DIR, "contacts.json")
@@ -79,7 +82,7 @@ class AuditTest(unittest.TestCase):
         self.assertEqual(e["to"], "u1")
         self.assertEqual(e["result"], "ok")
         self.assertEqual(e["attempt"], 1)
-        self.assertTrue(e["client_id"].startswith("muse-wechat-"))
+        self.assertTrue(e["client_id"].startswith("msg-relay-"))
         # Audit carries no message text.
         with open(ilink.SEND_AUDIT_FILE) as f:
             self.assertNotIn("hi", f.read())
@@ -138,9 +141,10 @@ class AuditTest(unittest.TestCase):
         self.assertIn("SEND_OK", out)
 
     def test_audit_cap_trims_old_lines(self):
+        base_ts = int(time.time()) - 2000
         with open(ilink.SEND_AUDIT_FILE, "w") as f:
             for i in range(1005):
-                f.write(json.dumps({"ts": i, "direction": "old"}) + "\n")
+                f.write(json.dumps({"ts": base_ts + i, "direction": "old"}) + "\n")
         with mock.patch.object(ilink, "api", return_value={"code": 0, "message_id": "mid-1"}):
             code, _ = _run(ilink.cmd_send, "u1", "ctx-1", "hi")
         self.assertEqual(code, 0)

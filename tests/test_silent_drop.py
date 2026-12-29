@@ -29,6 +29,8 @@ import ilink  # noqa: E402
 
 
 def _pin_paths(testcase):
+    ilink.CONFIG["enforce_outbound_allowlist"] = False
+    testcase.addCleanup(ilink.reload_config, None)
     ilink.BRIDGE = DATA_DIR
     ilink.SESSION_FILE = os.path.join(DATA_DIR, "session.json")
     ilink.CONTACTS_FILE = os.path.join(DATA_DIR, "contacts.json")

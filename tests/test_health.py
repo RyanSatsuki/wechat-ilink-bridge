@@ -204,12 +204,11 @@ class HealthTest(unittest.TestCase):
         proc = os.path.join(STATE_DIR, "ilink-processing.json")
         with open(proc, "w") as f:
             json.dump({"msgs": [{"x": 1}]}, f)
-        # ctime cannot be backdated; jump the clock forward 11 minutes
         future = time.time() + 660
         with mock.patch.object(ilink.time, "time", return_value=future):
             code, out = run_health()
         self.assertEqual(code, 1)
-        self.assertIn("worker may be stuck", out)
+        self.assertIn("still not done", out)
         self.assertIn("verdict: WARNINGS", out)
 
     def test_fresh_processing_claim_is_fine(self):
@@ -220,49 +219,6 @@ class HealthTest(unittest.TestCase):
         code, out = run_health()
         self.assertEqual(code, 0)
         self.assertIn("processing in flight", out)
-
-    def test_missing_snapshot_is_reported_not_fatal(self):
-        # A deploy without the snapshot generator is a valid state:
-        # health reports the line but does not warn.
-        write_session(bot_token="tok", login_at=int(time.time()) - 3600)
-        code, out = run_health()
-        self.assertEqual(code, 0)
-        self.assertIn("snapshot: missing", out)
-        self.assertNotIn("snapshot is stale", out)
-
-    def test_fresh_snapshot_reports_version_and_age(self):
-        write_session(bot_token="tok", login_at=int(time.time()) - 3600)
-        write_snapshot(version="33", age_seconds=1800)
-        code, out = run_health()
-        self.assertEqual(code, 0)
-        self.assertIn("snapshot: v33, 30m old", out)
-
-    def test_stale_snapshot_warns(self):
-        # Design C6: over 12h without a refresh means the hourly
-        # generator may have stopped — health must say so.
-        write_session(bot_token="tok", login_at=int(time.time()) - 3600)
-        write_snapshot(version="33", age_seconds=13 * 3600)
-        code, out = run_health()
-        self.assertEqual(code, 1)
-        self.assertIn("snapshot: v33, 13h old", out)
-        self.assertIn("snapshot is stale", out)
-        self.assertIn("verdict: WARNINGS", out)
-
-    def test_snapshot_without_updated_at_warns(self):
-        write_session(bot_token="tok", login_at=int(time.time()) - 3600)
-        write_snapshot(version="33", updated_at="")
-        code, out = run_health()
-        self.assertEqual(code, 1)
-        self.assertIn("snapshot: unreadable", out)
-        self.assertIn("no usable updated_at", out)
-
-    def test_snapshot_with_bad_timestamp_warns(self):
-        write_session(bot_token="tok", login_at=int(time.time()) - 3600)
-        write_snapshot(version="33", updated_at="not-a-date")
-        code, out = run_health()
-        self.assertEqual(code, 1)
-        self.assertIn("snapshot: unreadable", out)
-        self.assertIn("not parseable", out)
 
 
 if __name__ == "__main__":

@@ -36,6 +36,9 @@ class ReviewFixesTest(unittest.TestCase):
         # Pin the seen-ids file to a fresh temp path: unittest discover
         # runs every module in one process and ilink's data dir is frozen
         # at first import, so never rely on the shared one.
+        ilink.CONFIG["text_only"] = False
+        ilink.CONFIG["media_download_enabled"] = True
+        self.addCleanup(ilink.reload_config, None)
         self._old_seen = ilink.SEEN_FILE
         fd, self._seen_path = tempfile.mkstemp(prefix="ilink-seen-")
         os.close(fd)

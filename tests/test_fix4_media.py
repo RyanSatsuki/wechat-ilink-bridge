@@ -64,6 +64,9 @@ def _pin_paths(test):
     ilink.SEND_AUDIT_FILE = os.path.join(DATA_DIR, "send_audit.jsonl")
     ilink.DELIVERY_PENDING_FILE = os.path.join(DATA_DIR, "delivery_pending.json")
     ilink.TOKEN_STALE_FILE = os.path.join(DATA_DIR, "token_stale.json")
+    ilink.CONFIG["media_download_enabled"] = True
+    ilink.CONFIG["text_only"] = False
+    ilink.CONFIG["enforce_outbound_allowlist"] = False
     os.environ["ILINK_HOOK_STATE_DIR"] = STATE_DIR
     for d in (DATA_DIR, STATE_DIR, ilink.MEDIA_DIR):
         os.makedirs(d, exist_ok=True)
@@ -73,6 +76,7 @@ def _pin_paths(test):
 def _restore_paths(self):
     for name, value in self._saved.items():
         setattr(ilink, name, value)
+    ilink.reload_config(None)
 
 
 class _FakeResp:
@@ -753,17 +757,6 @@ class UploadRetryTest(unittest.TestCase):
         self.assertIn("MEDIA_TOO_LARGE", out.getvalue())
 
 
-class RetryAccountingDocTest(unittest.TestCase):
-    """L-18: AGENTS.md states the retry accounting (5 passes x 4
-    tries) and the wall-clock caveat."""
-
-    def test_agents_documents_passes_x_tries(self):
-        agents = os.path.join(os.path.dirname(os.path.abspath(__file__)),
-                              "..", "AGENTS.md")
-        with open(agents) as f:
-            text = f.read()
-        self.assertIn("5 fetch passes", text)
-        self.assertIn("wall clock", text)
 
 
 if __name__ == "__main__":

@@ -1,62 +1,36 @@
 #!/usr/bin/env python3
-"""iLink WeChat bot client (official Tencent protocol, no OpenClaw needed).
+"""msg-relay: slim, secure-by-default WeChat iLink text forwarder.
 
 Usage:
-  ilink.py qrcode              # get login QR, save image, print QR_CODE:<id>
-  ilink.py status <qrcode>     # poll scan status once (JSON)
-  ilink.py login <qrcode>      # poll until confirmed (up to 300s), save token
-  ilink.py bind [seconds] [--force]  # one 10-min owner-binding window (first sender wins + welcome)
-                               # --force only: open the window even when owner.json exists but is corrupt
-                               # (default refuses with BIND_OWNER_CONFIG_ERROR; inspect/restore first)
-  ilink.py poll                # fetch new messages since cursor (JSON; two-phase: see commit)
+  ilink.py qrcode              # get login QR, save image (0600), print QR_CODE:<id>
+  ilink.py login <qrcode>      # poll until confirmed (up to 300s), save session (0600)
+  ilink.py bind [seconds] [--force]  # bounded owner-binding window (default 600s, first sender wins)
+  ilink.py poll                # fetch new owner text messages since cursor (JSON; two-phase)
   ilink.py commit              # commit a poll round (commit block via stdin): cursor + seen ids
-  ilink.py daemon [--state-dir DIR] [--once]
-                               # hybrid poll daemon: long-poll in-process,
-                               # land batches to ilink-pending.json, light
-                               # typing, commit the cursor; the hook driver
-                               # keeps wake/alert/self-check (see AGENTS.md).
-                               # --once runs a single round (smoke tests).
-  ilink.py send <to> <ctx> <text> [--key <id>]  # send text reply (use - for stdin)
-  ilink.py proactive <to> <text> [--key <id>]   # proactive push via cached context_token
+  ilink.py send <to> <ctx> <text> [--key <id>]  # send verbatim text reply (use - for stdin)
+  ilink.py proactive <to> <text> [--key <id>]   # send verbatim proactive text via cached context_token
   ilink.py typing <to> <start|stop>  # show/cancel the "typing..." indicator
-  ilink.py warm-typing  # refresh cached typing tickets (no indicator shown)
-  ilink.py send-image <to> <ctx> <path> [--key <id>]   # reply with an image
-  ilink.py send-file <to> <ctx> <path> [--key <id>]    # reply with a file
-  ilink.py send-video <to> <ctx> <path> [--key <id>]   # reply with a video
-  ilink.py send-voice <to> <ctx> <path> <playtime_ms>   # DISABLED: channel silently drops outbound voice; use send-file (wav)
-  ilink.py proactive-image <to> <path>    # proactive image via cached ctx
-  ilink.py proactive-file <to> <path>     # proactive file via cached ctx
-  ilink.py health [--offline]  # self-check: auth, queue, last poll (exit 0 ok / 1 warn / 2 bad)
-  ilink.py smoke-test [--no-send] [--to <owner>]  # end-to-end chain check: login probe, receive readiness, real text+image to owner, ledger (exit 0 ok / 1 fail / 2 warn: probe skipped, chain unproven)
-  ilink.py watchdog [--max-age-mins N]  # dead-man's switch: hook heartbeat freshness (exit 0 fresh/recovered/disabled, 1 stale)
-  ilink.py rotate-chatlog  # archive past-month chatlog.md lines into chatlog-YYYY-MM.md (exit 0)
-  ilink.py rollback [--hook-dir <dir>]  # restore ilink.py (+ hook scripts) from newest .bak-* backup (exit 0 ok / 1 fail)
-  ilink.py version-check [--notify]  # compare local VERSION with the latest release tag (exit 0 ok / 1 fail; a failed fetch falls back to the cached tag and says so)
-  ilink.py update-to <tag> [--hook-dir <dir>]  # install a release tag: download + verify first, then atomic swap with backups (exit 0 ok / 1 fail)
-  ilink.py update-offer-check [owner_id]  # validate the update_offer marker: fresh (24h) + sender is a notified owner (exit 0 valid / 1 invalid; run before installing on a bare 'yes')
-  ilink.py stats  # offline snapshot: today's exchanges/sends, ledger, quote cache, media, session, queue (exit 0)
-  ilink.py preflight  # pre-login env check: Python, cryptography, network, writable dirs (exit 0 ok / 1 fail)
-  ilink.py proactive-video <to> <path>    # proactive video via cached ctx
-  ilink.py proactive-voice <to> <path> <playtime_ms>   # DISABLED: channel silently drops outbound voice; use proactive-file (wav)
+  ilink.py warm-typing         # refresh cached typing tickets (no indicator shown)
+  ilink.py health [--offline]  # self-check: auth, queue, config, last poll status (exit 0/1/2)
+  ilink.py smoke-test [--no-send] [--to <owner>]  # end-to-end check (text-only by default)
+  ilink.py watchdog [--max-age-mins N]  # hook heartbeat freshness check
+  ilink.py stats               # offline snapshot of local relay state
+  ilink.py preflight           # pre-login env check: Python, cryptography, iLink reachability, dirs
+  ilink.py fetch-media [file]  # download pending media (disabled by default in config)
+  ilink.py prune-media [--max-age-hours H] [--max-total-mb N] [--dry-run]
+  ilink.py prune-logs          # rotate and remove logs older than retention_days (<= 7d)
+  ilink.py log-event <event> <status> [msg_type] [code]  # append body-free event log entry
+  ilink.py config-show         # print resolved non-sensitive configuration (JSON)
+  ilink.py config-get <key>    # print one resolved configuration value
 
-  --key <id> is an idempotency key (e.g. the batch's first message_id):
-  a second invocation with the same key prints SEND_ALREADY_SENT and
-  does not call sendmessage again. A keyed send runs under an
-  inter-process ledger lock and persists its intent (with a stable
-  client_id) BEFORE calling sendmessage; only a confirmed success
-  flips the entry to sent, and a retry reuses the same client_id, so
-  the server's client_id dedupe covers the send-succeeded-but-
-  unconfirmed window too. Legacy ledger entries without a status
-  field (result 'ok') still count as sent. Every send attempt is also
-  appended to send_audit.jsonl in the data dir (timestamp, direction,
-  recipient, client_id, result, error type — never message text or
-  tokens). A retry under the same key with different text delivers at
-  most the first text — the deduped retry never re-delivers.
+  Disabled in slim-forwarder:
+    version-check, update-to, update-offer-check, subscribe, unsubscribe,
+    rollback, daemon, append-chatlog, rotate-chatlog, outbound media in text-only mode.
 """
 import base64
 from collections import Counter
 import contextlib
-from datetime import datetime
+from datetime import datetime, timezone
 import functools
 import inspect
 import io
@@ -76,87 +50,255 @@ import urllib.request
 
 try:
     import fcntl
-except ImportError:  # Windows has no fcntl: the ledger lock degrades
-    fcntl = None  # to a no-op there (single-process use is unaffected).
+except ImportError:  # Windows has no fcntl: file locks degrade to no-op there.
+    fcntl = None
+
+import relay_config
 
 BASE_URL = "https://ilinkai.weixin.qq.com"
-# Data directory (session token, contacts cache, downloaded media).
-# Override with the ILINK_DATA_DIR environment variable. Everything in here is
-# PRIVATE (the session file is a login credential) — never commit it.
-BRIDGE = os.environ.get(
-    "ILINK_DATA_DIR",
-    os.path.join(os.path.dirname(os.path.abspath(__file__)), "data"),
+_REPO_DIR = os.path.dirname(os.path.abspath(__file__))
+CONFIG = relay_config.load_config(base_dir=_REPO_DIR)
+
+# Data directory (session token, owner allowlist, contacts cache, logs).
+# Override with ILINK_DATA_DIR or [paths].data_dir in relay.conf.
+# Everything in here is PRIVATE (session.json is a login credential) — never commit it.
+BRIDGE = (
+    os.environ.get("ILINK_DATA_DIR")
+    or CONFIG.get("data_dir")
+    or os.path.join(_REPO_DIR, "data")
 )
 
 
-def _tighten_dir(path):
-    """Best-effort: a state dir holding credentials must not stay
-    group/other-readable. New dirs are created 0700 (see below);
-    a pre-existing over-wide dir is chmodded 0700 on startup —
-    best-effort only, so a read-only filesystem or an unusual
-    deployment never breaks startup (review 2026-12-15, M-03)."""
+def _tighten_dir(path, mode=None):
+    """Best-effort: a state/data dir holding credentials must stay 0700."""
+    target_mode = CONFIG.get("dir_mode", 0o700) if mode is None else mode
     try:
         if os.stat(path).st_mode & 0o077:
-            os.chmod(path, 0o700)
+            os.chmod(path, target_mode)
     except OSError:
         pass
 
 
-os.makedirs(BRIDGE, mode=0o700, exist_ok=True)
-_tighten_dir(BRIDGE)
-os.makedirs(os.path.join(BRIDGE, "media"), mode=0o700, exist_ok=True)
-_tighten_dir(os.path.join(BRIDGE, "media"))
+def _ensure_private_dir(path, mode=None):
+    target_mode = CONFIG.get("dir_mode", 0o700) if mode is None else mode
+    os.makedirs(path, mode=target_mode, exist_ok=True)
+    _tighten_dir(path, mode=target_mode)
+
+
+def _file_mode():
+    return CONFIG.get("file_mode", 0o600)
+
+
+def _make_client_id(tag=None):
+    prefix = CONFIG.get("client_id_prefix") or "msg-relay"
+    if tag:
+        return f"{prefix}-{tag}"
+    return f"{prefix}-{secrets.token_hex(16)}"
+
+
+def reload_config(config_path=None):
+    """Reload CONFIG from config_path (or default discovery) and sync derived globals."""
+    global CONFIG, BIND_DEFAULT_SECONDS, WELCOME_MESSAGES
+    global MEDIA_PRUNE_MAX_AGE_HOURS, MEDIA_PRUNE_MAX_AGE_DAYS, MEDIA_PRUNE_MAX_TOTAL_BYTES
+    CONFIG = relay_config.load_config(config_path=config_path, base_dir=_REPO_DIR)
+    BIND_DEFAULT_SECONDS = CONFIG["bind_window_seconds"]
+    WELCOME_MESSAGES = list(CONFIG["welcome_messages"])
+    MEDIA_PRUNE_MAX_AGE_HOURS = CONFIG["media_retention_hours"]
+    MEDIA_PRUNE_MAX_AGE_DAYS = max(1, (MEDIA_PRUNE_MAX_AGE_HOURS + 23) // 24)
+    MEDIA_PRUNE_MAX_TOTAL_BYTES = CONFIG["media_max_total_mb"] * 1024 * 1024
+    return CONFIG
+
+
+_ensure_private_dir(BRIDGE)
 SESSION_FILE = os.path.join(BRIDGE, "session.json")
 CONTACTS_FILE = os.path.join(BRIDGE, "contacts.json")  # from_user_id -> {context_token, updated_at}
 CONTACTS_LOCK_FILE = os.path.join(BRIDGE, "contacts.lock")  # inter-process lock for contacts read-modify-write
 SEEN_FILE = os.path.join(BRIDGE, "seen_ids.json")  # delivered inbound message_ids (dedupe)
+EVENT_LOG_FILE = os.path.join(BRIDGE, "relay.log")  # structured body-free event log (JSONL, 0600)
 SEND_AUDIT_FILE = os.path.join(BRIDGE, "send_audit.jsonl")  # one JSON line per send attempt
 SEND_LEDGER_FILE = os.path.join(BRIDGE, "send_ledger.json")  # idempotency key -> intent / successful send
 SEND_LEDGER_LOCK_FILE = os.path.join(BRIDGE, "send_ledger.lock")  # inter-process lock for keyed sends
 SEND_AUDIT_CAP = 1000  # audit lines kept; older lines are trimmed on write
-SEND_LEDGER_INTENT_TTL = 7 * 86400  # unconfirmed intent entries are kept 7 days, not 24h: a queued send task may resume days later, and a fresh client_id there would defeat the server-side dedupe the intent exists for (review 2026-12-10, round 3)
-SEND_LEDGER_SENT_TTL = 30 * 86400  # confirmed sent entries are kept 30 days: a late retry of the same key must still see SEND_ALREADY_SENT instead of re-sending
-SEND_LEDGER_UNKNOWN_TTL = 30 * 86400  # 'unknown' entries (sent but never confirmed, or an expired intent whose client_id was reused) are kept 30 days, aligned with sent: inside the window a retry reuses the client_id, past it a fresh one is issued like an expired sent entry (review 2026-12-15, round 4, H-06)
-LEDGER_CORRUPT_STATE_FILE = os.path.join(BRIDGE, "ledger_corrupt.json")  # health writes this status bit while the send ledger is corrupt, so the hook/keeper alert chain can see it without parsing health output (round 4, M-13); removed once the ledger loads cleanly again
-DELIVERY_PENDING_FILE = os.path.join(BRIDGE, "delivery_pending.json")  # message_id -> {to, client_id, at, kind}: sent, echo not yet seen
-DELIVERY_PENDING_LOCK_FILE = os.path.join(BRIDGE, "delivery_pending.lock")  # inter-process lock for delivery_pending read-modify-write (round 4, M-12)
-DELIVERY_ECHO_TIMEOUT = 120  # seconds without an echo before a sent message is reported no_echo
-DELIVERY_PENDING_CAP = 200  # entries kept; oldest pruned first on write
-QUOTE_CACHE_FILE = os.path.join(BRIDGE, "quote_cache.json")  # msg_id -> quoted original {text, kind, from, at, media_path?}; plus svr_id -> msg_id
-QUOTE_CACHE_LOCK_FILE = os.path.join(BRIDGE, "quote_cache.lock")  # inter-process lock for cache read-modify-write
-QUOTE_CACHE_TTL = 30 * 86400  # quoted originals older than this are pruned on write (mirrors official text retention)
-QUOTE_CACHE_CAP = 10000  # entries kept; oldest pruned first on write (mirrors official per-account cap)
-MEDIA_MAX_BYTES = 100 * 1024 * 1024  # media sends refuse above this size:
-# the protocol needs the whole file AES-encrypted and uploaded in one
-# POST, so a send reads the file fully into memory (plus ciphertext).
-# Refusing up front beats letting a huge file exhaust process memory;
-# chunked upload would need a protocol change and is out of scope.
-# Entry-level fetch passes before a failed media entry's descriptor is
-# dropped for good (review 2026-12-10, round 3): each pass itself
-# retries the CDN up to 4 times, so a transient outage gets 5 passes
-# to recover. Between passes the entry sits in `retry_wait` with a
-# backoff (60s x attempts, capped at 5 minutes); fetch-media only
-# retries it once the backoff has elapsed.
+SEND_LEDGER_INTENT_TTL = 7 * 86400
+SEND_LEDGER_SENT_TTL = 30 * 86400
+SEND_LEDGER_UNKNOWN_TTL = 30 * 86400
+LEDGER_CORRUPT_STATE_FILE = os.path.join(BRIDGE, "ledger_corrupt.json")
+DELIVERY_PENDING_FILE = os.path.join(BRIDGE, "delivery_pending.json")
+DELIVERY_PENDING_LOCK_FILE = os.path.join(BRIDGE, "delivery_pending.lock")
+DELIVERY_ECHO_TIMEOUT = 120
+DELIVERY_PENDING_CAP = 200
+QUOTE_CACHE_FILE = os.path.join(BRIDGE, "quote_cache.json")
+QUOTE_CACHE_LOCK_FILE = os.path.join(BRIDGE, "quote_cache.lock")
+QUOTE_CACHE_TTL = 30 * 86400
+QUOTE_CACHE_CAP = 10000
+MEDIA_MAX_BYTES = 100 * 1024 * 1024
 MEDIA_FETCH_MAX_ATTEMPTS = 5
 MEDIA_FETCH_RETRY_BASE_SECS = 60
 MEDIA_FETCH_RETRY_MAX_SECS = 300
-# Total wall-clock budget for one _http_get_range read loop (review
-# 2026-12-15, M-29): the 60s socket timeout only bounds a single
-# read(), so a server dribbling 64KiB just under it could otherwise
-# stretch one call to hours. Past the deadline the read stops and
-# counts as incomplete, so the caller resumes/retries. A single
-# blocked read can still overrun the deadline by up to one socket
-# timeout. The 300s figure is a code-side bound; the real worst-case
-# drip time is still to be measured against a live slow server.
 MEDIA_DOWNLOAD_TOTAL_TIMEOUT_SECS = 300
-# Downloads share the same cap (M3): an inbound item larger than this
-# is refused before its ciphertext can exhaust poll's memory.
 MEDIA_DIR = os.path.join(BRIDGE, "media")
 CDN_BASE_URL = "https://novac2c.cdn.weixin.qq.com/c2c"
 
 # MessageItemType: TEXT=1, IMAGE=2, VOICE=3, FILE=4, VIDEO=5
 ITEM_TYPE_NAMES = {1: "text", 2: "image", 3: "voice", 4: "file", 5: "video"}
 ITEM_KEY = {2: "image_item", 3: "voice_item", 4: "file_item", 5: "video_item"}
+
+
+def _rotate_and_prune_log(path, max_bytes=None, retention_days=None,
+                          max_backups=None, is_jsonl=True, now=None):
+    """Rotate a log file past max_bytes and remove expired records/backups.
+
+    Retention is enforced both on rotated archive files (by mtime) and on
+    active log lines (by epoch/ts in JSONL or [YYYY-MM-DD HH:MM:SS] prefix
+    in plain logs), so logs never retain data older than retention_days
+    (default 7 days, capped at 7). Never raises.
+    """
+    try:
+        if now is None:
+            now = int(time.time())
+        if max_bytes is None:
+            max_bytes = int(CONFIG.get("log_max_bytes", 1048576))
+        if retention_days is None:
+            retention_days = min(
+                int(CONFIG.get("log_retention_days", 7)),
+                relay_config.MAX_LOG_RETENTION_DAYS,
+            )
+        if max_backups is None:
+            max_backups = int(CONFIG.get("log_max_backups", 7))
+        cutoff = now - max(1, retention_days) * 86400
+        mode = _file_mode()
+
+        # 1. Prune expired lines inside the active file first.
+        if os.path.isfile(path):
+            try:
+                with open(path, encoding="utf-8", errors="replace") as f:
+                    lines = f.readlines()
+            except OSError:
+                lines = []
+            if lines:
+                kept = []
+                pruned_any = False
+                for ln in lines:
+                    keep = True
+                    if is_jsonl:
+                        try:
+                            obj = json.loads(ln)
+                            ep = obj.get("epoch")
+                            if ep is None:
+                                ep = obj.get("ts")
+                            if isinstance(ep, (int, float)) and int(ep) < cutoff:
+                                keep = False
+                        except (ValueError, AttributeError, TypeError):
+                            pass
+                    else:
+                        m = re.match(r"^\[(\d{4}-\d{2}-\d{2} \d{2}:\d{2}:\d{2})\]", ln)
+                        if m:
+                            try:
+                                ep = int(time.mktime(time.strptime(m.group(1), "%Y-%m-%d %H:%M:%S")))
+                                if ep < cutoff:
+                                    keep = False
+                            except (ValueError, OverflowError):
+                                pass
+                    if keep:
+                        kept.append(ln)
+                    else:
+                        pruned_any = True
+                if pruned_any:
+                    _atomic_write(path, lambda f, k=kept: f.writelines(k), mode=mode)
+
+        # 2. Size-based rotation of the active log file.
+        if os.path.isfile(path) and os.path.getsize(path) >= max_bytes:
+            stamp = time.strftime("%Y%m%d-%H%M%S", time.gmtime(now))
+            rotated = f"{path}.{stamp}"
+            idx = 1
+            while os.path.exists(rotated):
+                rotated = f"{path}.{stamp}.{idx}"
+                idx += 1
+            os.replace(path, rotated)
+            try:
+                os.chmod(rotated, mode)
+            except OSError:
+                pass
+
+        # 3. Clean up rotated backups older than retention_days or past max_backups.
+        log_dir = os.path.dirname(os.path.abspath(path))
+        base = os.path.basename(path) + "."
+        backups = []
+        try:
+            for name in os.listdir(log_dir):
+                if not name.startswith(base) or ".tmp-" in name:
+                    continue
+                full = os.path.join(log_dir, name)
+                if not os.path.isfile(full):
+                    continue
+                try:
+                    mtime = int(os.stat(full).st_mtime)
+                except OSError:
+                    continue
+                if mtime < cutoff:
+                    try:
+                        os.remove(full)
+                    except OSError:
+                        pass
+                else:
+                    backups.append((mtime, full))
+        except OSError:
+            return
+        if len(backups) > max_backups:
+            backups.sort(key=lambda item: item[0], reverse=True)
+            for _, old_path in backups[max_backups:]:
+                try:
+                    os.remove(old_path)
+                except OSError:
+                    pass
+    except Exception:
+        pass
+
+
+def _log_event(event, status="ok", msg_type=None, code=None, now=None):
+    """Append one structured, body-free event record to EVENT_LOG_FILE (0600).
+
+    Records only timestamp, event category, message type (optional),
+    status (ok/denied/ignored/error), and an optional status code —
+    never message text, tokens, or filenames. Never raises.
+    """
+    try:
+        if now is None:
+            now = int(time.time())
+        ts_iso = datetime.fromtimestamp(now, tz=timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+        entry = {
+            "ts": ts_iso,
+            "epoch": now,
+            "app": CONFIG.get("app_name", "msg-relay"),
+            "event": str(event)[:64],
+            "status": str(status)[:32],
+        }
+        if msg_type:
+            entry["msg_type"] = str(msg_type)[:32]
+        if code:
+            entry["code"] = str(code)[:64]
+        log_path = EVENT_LOG_FILE
+        _ensure_private_dir(os.path.dirname(os.path.abspath(log_path)))
+        mode = _file_mode()
+        fd = os.open(log_path, os.O_WRONLY | os.O_CREAT | os.O_APPEND, mode)
+        with os.fdopen(fd, "a", encoding="utf-8") as f:
+            f.write(json.dumps(entry, ensure_ascii=False) + "\n")
+        try:
+            os.chmod(log_path, mode)
+        except OSError:
+            pass
+        _rotate_and_prune_log(log_path, is_jsonl=True, now=now)
+    except Exception:
+        pass
+
+
+def _prune_all_logs(now=None):
+    """Rotate and prune relay.log, send_audit.jsonl, and poll.log."""
+    _rotate_and_prune_log(EVENT_LOG_FILE, is_jsonl=True, now=now)
+    _rotate_and_prune_log(SEND_AUDIT_FILE, is_jsonl=True, now=now)
+    poll_log = os.path.join(BRIDGE, "poll.log")
+    _rotate_and_prune_log(poll_log, is_jsonl=False, now=now)
+
 
 
 def _aes_ecb_decrypt(ciphertext: bytes, key: bytes) -> bytes:
@@ -426,6 +568,11 @@ def download_media_item(item: dict, item_type: int, on_progress=None):
     against a live server, see the report's section 6 item 9);
     without such a field there is no integrity guarantee — see
     AGENTS.md."""
+    if not CONFIG.get("media_download_enabled", False):
+        _log_event("media_download", status="denied",
+                   msg_type=ITEM_TYPE_NAMES.get(item_type, "unknown"),
+                   code="media_download_disabled")
+        return None, "media_download_disabled"
     key = ITEM_KEY.get(item_type)
     if not key:
         return None, "unsupported_type"
@@ -654,6 +801,11 @@ def download_media_item(item: dict, item_type: int, on_progress=None):
         print("MEDIA_ERROR:could not allocate output file",
               file=sys.stderr, flush=True)
         return None, "incomplete"
+    try:
+        with contextlib.redirect_stdout(io.StringIO()):
+            cmd_prune_media(max_age_hours=CONFIG.get("media_retention_hours", 24))
+    except Exception:
+        pass
     return path, None
 
 
@@ -865,13 +1017,15 @@ def _fetch_media_file_locked(path, heartbeat=None, should_stop=None):
 
 def cmd_fetch_media(argv=None):
     """Fetch media for one landed batch: `ilink.py fetch-media [file]`.
-    With no argument the batch is resolved in the hook state dir
-    (pending, else processing). Patches the batch in place, then
-    prints one FETCH_MEDIA line. Exit 0 (nothing to do is also 0);
-    exit 1 when the batch file is unreadable/corrupt. Retries once
-    when the batch was claimed (moved) mid-run."""
+    Disabled by default (media.download_enabled = false). When enabled,
+    downloads pending media and runs auto-cleanup for files older than
+    media.retention_hours (<= 24h)."""
+    if not CONFIG.get("media_download_enabled", False):
+        _log_event("fetch_media", status="denied", code="media_download_disabled")
+        print("MEDIA_DOWNLOAD_DISABLED")
+        return 1
     args = list(argv[2:] if argv is not None else sys.argv[2:])
-    state_dir = _daemon_state_dir()
+    state_dir = _hook_state_dir()
     explicit = args[0] if args else None
     for _attempt in range(2):
         path = explicit or _resolve_fetch_batch(state_dir)
@@ -890,9 +1044,9 @@ def cmd_fetch_media(argv=None):
     return 0
 
 
-MEDIA_PRUNE_MAX_AGE_DAYS = 30  # align with QUOTE_CACHE_TTL: a quoted
-# original expires from the cache after the same window
-MEDIA_PRUNE_MAX_TOTAL_BYTES = 500 * 1024 * 1024
+MEDIA_PRUNE_MAX_AGE_HOURS = CONFIG["media_retention_hours"]  # default 24h (<= 24h)
+MEDIA_PRUNE_MAX_AGE_DAYS = max(1, (MEDIA_PRUNE_MAX_AGE_HOURS + 23) // 24)
+MEDIA_PRUNE_MAX_TOTAL_BYTES = CONFIG["media_max_total_mb"] * 1024 * 1024
 
 
 def _quote_referenced_media_paths():
@@ -950,29 +1104,34 @@ def _batch_referenced_media_paths(state_dir):
     return paths, {os.path.basename(p) for p in paths}
 
 
-def cmd_prune_media(max_age_days=MEDIA_PRUNE_MAX_AGE_DAYS,
-                    max_total_bytes=MEDIA_PRUNE_MAX_TOTAL_BYTES,
-                    dry_run=False):
-    """Delete downloaded media older than max_age_days, then oldest-first
-    down to max_total_bytes. Files still referenced by the quote cache
-    or by a landed batch (pending/processing) are exempt from both
-    passes. Prints PRUNE_OK (or PRUNE_DRY_RUN) deleted=N freed=BYTES
-    skipped=M subdirs=S; PRUNE_PARTIAL + exit 1 when some files could
-    not be removed (L-24: callers can tell a partial run from a clean
-    one). A single unreadable/unremovable file is skipped, never
-    fatal. Negative limits are refused (L-19). When the quote cache
-    or a landed batch cannot be read, prune refuses entirely
-    (PRUNE_ABORTED, exit 1) instead of deleting with an unknown
-    exemption set (M-34). Subdirectories are never entered; they are
-    only counted in subdirs= (L-19)."""
-    if max_age_days < 0 or max_total_bytes < 0:
-        print("PRUNE_BAD_ARG:negative --max-age-days/--max-total-mb refused")
+def cmd_prune_media(max_age_days=None,
+                    max_total_bytes=None,
+                    dry_run=False,
+                    max_age_hours=None):
+    """Delete downloaded media older than max_age_hours (default from config,
+    <= 24h), then oldest-first down to max_total_bytes. Files still referenced
+    by a landed batch (or quote cache when present) are exempt."""
+    if max_total_bytes is None:
+        max_total_bytes = CONFIG.get("media_max_total_mb", 100) * 1024 * 1024
+    if max_age_hours is None:
+        if max_age_days is not None:
+            if max_age_days < 0:
+                print("PRUNE_BAD_ARG:negative --max-age-days/--max-total-mb refused")
+                return 2
+            max_age_hours = max_age_days * 24
+        else:
+            max_age_hours = min(
+                int(CONFIG.get("media_retention_hours", 24)),
+                relay_config.MAX_MEDIA_RETENTION_HOURS,
+            )
+    if max_age_hours < 0 or max_total_bytes < 0:
+        print("PRUNE_BAD_ARG:negative --max-age-hours/--max-total-mb refused")
         return 2
     now = int(time.time())
-    cutoff = now - max_age_days * 86400
+    cutoff = now - int(max_age_hours * 3600)
     try:
         ref_paths, ref_names = _quote_referenced_media_paths()
-        b_paths, b_names = _batch_referenced_media_paths(_daemon_state_dir())
+        b_paths, b_names = _batch_referenced_media_paths(_hook_state_dir())
     except ValueError as e:
         print(f"PRUNE_ABORTED:{e}")
         return 1
@@ -1046,168 +1205,8 @@ def cmd_prune_media(max_age_days=MEDIA_PRUNE_MAX_AGE_DAYS,
     return 1 if skipped > 0 else 0
 
 
-# --- Version check ----------------------------------------------------------
-# A deployed bridge notifies its own owner when the repo publishes a new
-# release. Release discipline: bump VERSION here BEFORE tagging the
-# release — a forgotten bump makes every deployment report itself
-# outdated forever, since the check compares this constant with the
-# latest release tag.
-VERSION = "1.3.3"
-# iLink protocol channel version, following upstream
-# @tencent-weixin/openclaw-weixin 2.4.10 (2026-10-11). Upstream sends
-# its own package version here; this bridge used to hardcode "1.0.2"
-# and the server still accepted it, but the declared client is then
-# years behind. Bumped 2026-11-23 by user decision.
+VERSION = "1.3.3-slim"
 CHANNEL_VERSION = "2.4.10"
-VERSION_CHECK_URL = ("https://api.github.com/repos/gfydfhcf/"
-                     "wechat-ilink-muse-bridge/releases/latest")
-VERSION_NOTIFY_FILE = os.path.join(BRIDGE, "version_notify.json")
-
-
-def _parse_version(s):
-    """'v1.2.0' -> (1, 2, 0). Unparseable segments become 0; missing
-    parts pad to three, so '1.2' compares equal to '1.2.0'. Extra
-    segments are kept, so '1.2.3.4' is newer than '1.2.3' (the old
-    code truncated to three segments and called them equal). The
-    prerelease suffix (after '-') is NOT part of this tuple — see
-    _split_version, which _compare_versions uses."""
-    s = (s or "").strip().lstrip("vV")
-    core = s.split("-", 1)[0]
-    parts = []
-    for seg in core.split("."):
-        try:
-            parts.append(int(seg))
-        except ValueError:
-            parts.append(0)
-    while len(parts) < 3:
-        parts.append(0)
-    return tuple(parts)
-
-
-def _split_version(s):
-    """(numeric_tuple, prerelease_or_None): '1.4.0-rc1' ->
-    ((1, 4, 0), 'rc1'); '1.4.0' -> ((1, 4, 0), None)."""
-    s = (s or "").strip().lstrip("vV")
-    core, sep, pre = s.partition("-")
-    return _parse_version(core), (pre or None)
-
-
-def _compare_prerelease(a, b):
-    """Compare two prerelease strings (both non-None), semver-style:
-    dot-separated identifiers; numeric identifiers compare
-    numerically and sort before alphanumeric ones; alphanumeric
-    identifiers compare lexically; a shorter list that is a prefix
-    of the longer one sorts first."""
-    def _ids(pre):
-        out = []
-        for part in pre.split("."):
-            if part.isdigit():
-                out.append((0, int(part), ""))
-            else:
-                out.append((1, 0, part))
-        return out
-    return (_ids(a) > _ids(b)) - (_ids(a) < _ids(b))
-
-
-def _compare_versions(a, b):
-    """-1 if a<b, 0 if equal, 1 if a>b. Numeric segments compare
-    first; when they tie, a prerelease is LOWER than the same-number
-    release ('1.4.0-rc1' < '1.4.0', '1.3.2-beta' < '1.3.2'), so a
-    prerelease tag is never mistaken for the formal release."""
-    pa, pre_a = _split_version(a)
-    pb, pre_b = _split_version(b)
-    if pa != pb:
-        return (pa > pb) - (pa < pb)
-    if pre_a == pre_b:
-        return 0
-    if pre_a is None:
-        return 1  # a is the release, b is a prerelease of the same number
-    if pre_b is None:
-        return -1
-    return _compare_prerelease(pre_a, pre_b)
-
-
-def _fetch_latest_release():
-    """Return (release_dict_or_None, status, retry_after).
-    status: 'ok' | 'rate_limited' | 'network_error' | 'bad_response'.
-    A 403/429 from the GitHub API is reported as 'rate_limited'
-    (with the Retry-After header when the server sent one) instead
-    of being lumped with a dead network, so the caller can tell the
-    operator 'back off' from 'you are offline'. Never raises: a
-    background check must not crash the caller."""
-    try:
-        req = urllib.request.Request(
-            VERSION_CHECK_URL,
-            headers={"User-Agent": "wechat-ilink-muse-bridge"})
-        with urllib.request.urlopen(req, timeout=15) as resp:
-            data = json.load(resp)
-        if isinstance(data, dict):
-            return data, "ok", None
-        return None, "bad_response", None
-    except urllib.error.HTTPError as e:
-        if e.code in (403, 429):
-            retry_after = None
-            try:
-                retry_after = e.headers.get("Retry-After") if e.headers else None
-            except Exception:
-                retry_after = None
-            return None, "rate_limited", retry_after
-        return None, "network_error", None
-    except Exception:
-        return None, "network_error", None
-
-
-def _update_notify_text(tag, rel):
-    """Notification text for a new release: version, a short excerpt of
-    the release notes (mechanical truncation to 800 chars, not a
-    curated summary), the release page link, and the install/postpone
-    question."""
-    body = (rel.get("body") or "").strip()
-    excerpt = body[:800]
-    if len(body) > 800:
-        excerpt += "……"
-    lines = [f"微信桥有新版了：{tag}（当前 {VERSION}）。"]
-    if excerpt:
-        lines.append(f"【更新内容】{excerpt}")
-    else:
-        lines.append("【更新内容】（本次无更新说明）")
-    url = rel.get("html_url") or (
-        "https://github.com/gfydfhcf/wechat-ilink-muse-bridge"
-        f"/releases/tag/{tag}")
-    lines.append(f"详情：{url}")
-    lines.append("回「安装更新」我就在后台装好告诉你，回「暂时别了」就先不装。")
-    return "\n".join(lines)
-
-
-class VersionNotifyCorrupt(Exception):
-    """version_notify.json exists but is unusable. Fail-closed like
-    the send ledger: a corrupt subscription file must never read as
-    "nobody subscribed", or every release reminder would silently
-    stop with no alarm (review 2026-12-15, round 4, M-26)."""
-
-
-def _load_version_notify():
-    """Load version_notify.json: {"subscribed": [owner_ids],
-    "notified": {owner_id: tag}}. A missing file reads as empty
-    (fresh deploy, nobody subscribed yet). A present-but-corrupt
-    file raises VersionNotifyCorrupt — callers must fail the notify
-    / subscribe command instead of treating damage as "no
-    subscribers".
-    NOTE: the pre-subscription shape {"last_notified_tag": ...} is
-    deliberately ignored — subscriptions are opt-in from scratch, so
-    every owner gets at most one notice per tag after subscribing."""
-    try:
-        with open(VERSION_NOTIFY_FILE) as f:
-            data = json.load(f)
-    except FileNotFoundError:
-        return {}
-    except (OSError, ValueError) as e:
-        raise VersionNotifyCorrupt(
-            f"version_notify.json unreadable: {e}")
-    if not isinstance(data, dict):
-        raise VersionNotifyCorrupt(
-            "version_notify.json is not an object")
-    return data
 
 
 def _fsync_dir(dirpath):
@@ -1310,244 +1309,7 @@ def _json_file_readable(path):
         return False
 
 
-def _save_version_notify(state):
-    """Persist the version-notify state. Returns True on success,
-    False on failure (with a stderr warning, so a cron run can see
-    it): a lost save means the next run re-notifies, and silently
-    swallowing that used to hide it (review 2026-12-15, round 4,
-    M-23). Callers decide the exit code; never raise here."""
-    try:
-        _atomic_write(VERSION_NOTIFY_FILE, lambda f: json.dump(state, f))
-        return True
-    except Exception as e:
-        print(f"WARNING: version_notify save failed: {type(e).__name__}: "
-              f"{e}", file=sys.stderr, flush=True)
-        return False
 
-
-SUBSCRIBE_ASK_FILE = os.path.join(BRIDGE, "subscribe_ask.json")
-SUBSCRIBE_ASK_TTL = 86400
-
-
-def _write_subscribe_ask(owner_id):
-    """Open the subscribe-question window after the welcome is
-    delivered. Best-effort: a failed write just means the worker has
-    no window to interpret a bare 'yes' against."""
-    try:
-        _save_json_atomic(SUBSCRIBE_ASK_FILE,
-                          {"owner_id": owner_id,
-                           "asked_at": int(time.time())})
-    except Exception:
-        pass
-
-
-def _clear_subscribe_ask():
-    try:
-        os.remove(SUBSCRIBE_ASK_FILE)
-    except OSError:
-        pass
-
-
-def cmd_subscribe(owner_id):
-    """Opt an owner into release reminders. Idempotent, and clears any
-    pending subscribe question (the decision has been made). A corrupt
-    subscription file fails the command (never silently rebuild it
-    empty), and a failed save fails it too — printing SUBSCRIBED for
-    a subscription that did not persist would be a lie."""
-    try:
-        state = _load_version_notify()
-    except VersionNotifyCorrupt as e:
-        print(f"SUBSCRIBE_FAILED:corrupt:{e}")
-        return 1
-    subscribed = state.get("subscribed") or []
-    if owner_id not in subscribed:
-        subscribed.append(owner_id)
-    state["subscribed"] = subscribed
-    if not _save_version_notify(state):
-        print("SUBSCRIBE_FAILED:save")
-        return 1
-    _clear_subscribe_ask()
-    print(f"SUBSCRIBED:{owner_id}")
-    return 0
-
-
-def cmd_unsubscribe(owner_id):
-    """Opt an owner out of release reminders. Idempotent, and clears
-    any pending subscribe question. Same fail-closed rules as
-    cmd_subscribe: a corrupt file or a failed save fails the
-    command instead of printing UNSUBSCRIBED for nothing."""
-    try:
-        state = _load_version_notify()
-    except VersionNotifyCorrupt as e:
-        print(f"UNSUBSCRIBE_FAILED:corrupt:{e}")
-        return 1
-    state["subscribed"] = [o for o in (state.get("subscribed") or [])
-                           if o != owner_id]
-    if not _save_version_notify(state):
-        print("UNSUBSCRIBE_FAILED:save")
-        return 1
-    _clear_subscribe_ask()
-    print(f"UNSUBSCRIBED:{owner_id}")
-    return 0
-
-
-VERSION_CHECK_CACHE_FILE = os.path.join(BRIDGE, "version_check_cache.json")
-
-
-def _load_version_check_cache():
-    """Last successful version-check result, or {} when there is
-    none / it is corrupt. Only tag/html_url/body are cached."""
-    try:
-        with open(VERSION_CHECK_CACHE_FILE) as f:
-            data = json.load(f)
-        return data if isinstance(data, dict) else {}
-    except Exception:
-        return {}
-
-
-def _save_version_check_cache(rel):
-    """Best-effort: a failed cache write just means the next failed
-    check has nothing to fall back on."""
-    try:
-        _save_json_atomic(VERSION_CHECK_CACHE_FILE, {
-            "tag": rel.get("tag_name"),
-            "html_url": rel.get("html_url") or "",
-            "body": (rel.get("body") or "")[:4000],
-            "checked_at": int(time.time())})
-    except Exception:
-        pass
-
-
-def cmd_version_check(notify=False):
-    """Compare local VERSION with the upstream latest release tag.
-    Prints UP_TO_DATE, UPDATE_AVAILABLE:<tag>, or
-    VERSION_CHECK_FAILED:<status> where status distinguishes a
-    rate limit ('rate_limited', with a RATE_LIMIT_RETRY_AFTER line
-    when the server sent one) from a dead network
-    ('network_error') and a malformed response ('bad_response').
-    When the fetch fails but a previous successful check was cached,
-    the cached tag is used instead and the output says so
-    (VERSION_CHECK_FAILED:<status> + VERSION_CHECK_CACHED:<tag>):
-    a stale answer, labelled as such, beats no answer for a cron
-    that only needs to know 'is there something newer'. With
-    --notify and an update available, sends one proactive
-    notification to each SUBSCRIBED owner who has a cached
-    context_token and was not already notified for this tag.
-    Unsubscribed owners are never notified. A failed send is not
-    recorded, so the next check retries it (an offline bot's notice is
-    deferred, not lost). With --notify, the message also carries a
-    release-notes excerpt and the install question, and a successful
-    send writes an update_offer marker (tag, owners, time) that the
-    worker uses to recognize an affirmative reply as 'install it'."""
-    rel, status, retry_after = _fetch_latest_release()
-    if rel is not None:
-        if rel.get("tag_name"):
-            _save_version_check_cache(rel)
-        else:
-            rel, status = None, "bad_response"
-    if rel is None:
-        cached = _load_version_check_cache()
-        tag = cached.get("tag")
-        if not isinstance(tag, str) or not tag:
-            print(f"VERSION_CHECK_FAILED:{status}")
-            if retry_after is not None:
-                print(f"RATE_LIMIT_RETRY_AFTER:{retry_after}")
-            return 1
-        print(f"VERSION_CHECK_FAILED:{status}")
-        if retry_after is not None:
-            print(f"RATE_LIMIT_RETRY_AFTER:{retry_after}")
-        print(f"VERSION_CHECK_CACHED:{tag}")
-        rel = {"tag_name": tag, "body": cached.get("body") or "",
-               "html_url": cached.get("html_url") or ""}
-    tag = rel.get("tag_name")
-    if _compare_versions(VERSION, tag) >= 0:
-        print("UP_TO_DATE")
-        return 0
-    print(f"UPDATE_AVAILABLE:{tag}")
-    if not notify:
-        return 0
-    return _version_notify_locked(tag, rel)
-
-
-VERSION_NOTIFY_LOCK_FILE = os.path.join(BRIDGE, "version_notify.lock")
-
-
-def _do_version_notify(tag, rel):
-    """Send one proactive update notice to each subscribed owner not
-    yet notified for this tag. Callers must hold the version-notify
-    lock across this call (see _version_notify_locked): the
-    load → send → save sequence is only once-per-owner-per-tag when
-    two concurrent runs cannot both observe the same pending set.
-    A corrupt subscription file fails the run (never "no
-    subscribers"). A partial failure — at least one owner notified,
-    at least one failed — returns the failing code and prints
-    VERSION_NOTIFY_PARTIAL:<owners>, so a cron run never reports 0
-    for a half-delivered round; a failed state save also returns 1
-    (the next run re-notifies, which is honest, not silent)."""
-    try:
-        state = _load_version_notify()
-    except VersionNotifyCorrupt as e:
-        print(f"VERSION_NOTIFY_FAILED:corrupt:{e}")
-        return 1
-    subscribed = state.get("subscribed") or []
-    notified = state.get("notified") or {}
-    if not subscribed:
-        print("NO_SUBSCRIBERS")
-        return 0  # nobody to notify: quiet success, not a cron failure
-    pending = [o for o in subscribed if notified.get(o) != tag]
-    if not pending:
-        return 0  # everyone already notified for this tag: quiet success
-    contacts = load_contacts()
-    reachable = [o for o in pending
-                 if (contacts.get(o) or {}).get("context_token")]
-    if not reachable:
-        print("NO_CONTEXT_TOKEN")
-        return 1
-    sent_any = False
-    last_code = 0
-    sent_owners = []
-    failed_owners = []
-    text = _update_notify_text(tag, rel)
-    for owner in reachable:
-        # Deterministic key (round 4, M-14): a crash between the
-        # send and the notified-state save used to re-notify with a
-        # fresh client_id; the same key now dedupes the retry.
-        code = cmd_proactive(owner, text,
-                             key=f"version-notify:{tag}:{owner}")
-        if code == 0:
-            notified[owner] = tag
-            sent_any = True
-            sent_owners.append(owner)
-        else:
-            last_code = code
-            failed_owners.append(owner)
-    state["subscribed"] = subscribed
-    state["notified"] = notified
-    state["checked_at"] = int(time.time())
-    saved = _save_version_notify(state)
-    if sent_any:
-        _write_update_offer(tag, sent_owners)
-    code = 0
-    if failed_owners:
-        print(f"VERSION_NOTIFY_PARTIAL:{','.join(failed_owners)}")
-        code = last_code or 1
-    elif not sent_any:
-        code = last_code or 1
-    if not saved:
-        code = 1
-    return code
-
-
-# Bounded wait for the version-notify / contacts / quote-cache locks
-# (review 2026-12-15, round 4, M-44). These used to take a blocking
-# LOCK_EX with no timeout, so a holder stuck in a ~120s upload dragged
-# every waiter with it — the fix3 checklist's "no unbounded blocking
-# point" claim was wrong for these locks. Now every wait is
-# LOCK_EX|LOCK_NB with finite retries; a waiter that cannot get the
-# lock in LOCK_ACQUIRE_TIMEOUT seconds reports LOCK_TIMEOUT and lets
-# its caller decide (fail-closed, or proceed unlocked for the
-# best-effort quote cache). The send-ledger lock (M-07) is owned by
-# another module and is deliberately NOT converted here.
 LOCK_ACQUIRE_TIMEOUT = 30  # seconds
 LOCK_ACQUIRE_RETRY_INTERVAL = 0.1  # seconds between non-blocking tries
 
@@ -1571,713 +1333,12 @@ def _flock_with_timeout(fd, timeout=None):
             time.sleep(LOCK_ACQUIRE_RETRY_INTERVAL)
 
 
-def _version_notify_locked(tag, rel):
-    """Run _do_version_notify under an inter-process flock so two
-    concurrent version-check runs cannot double-send. Fail-closed
-    like the send ledger lock: when fcntl exists but the lock cannot
-    be taken — open error, or LOCK_TIMEOUT after a bounded wait —
-    return 1 WITHOUT sending (the old code fell back to unlocked and
-    could double-notify). No fcntl (non-POSIX) still runs unlocked,
-    same as the ledger lock there."""
-    fd = None
-    if fcntl is not None:
-        try:
-            fd = os.open(VERSION_NOTIFY_LOCK_FILE,
-                         os.O_CREAT | os.O_RDWR, 0o600)
-        except Exception as e:
-            print(f"VERSION_NOTIFY_FAILED:lock:{type(e).__name__}: {e}",
-                  file=sys.stderr, flush=True)
-            return 1
-        if not _flock_with_timeout(fd):
-            print("LOCK_TIMEOUT:version-notify", file=sys.stderr, flush=True)
-            os.close(fd)
-            return 1
-    try:
-        return _do_version_notify(tag, rel)
-    finally:
-        if fd is not None:
-            try:
-                fcntl.flock(fd, fcntl.LOCK_UN)
-            finally:
-                os.close(fd)
 
-
-UPDATE_OFFER_FILE = os.path.join(BRIDGE, "update_offer.json")
-UPDATE_OFFER_TTL = 86400
-
-
-def _write_update_offer(tag, owners):
-    """Record that these owners were offered this tag, so the worker
-    can recognize a fresh affirmative reply as 'install it'.
-    Best-effort: a failed write just means no recognition window."""
-    try:
-        _save_json_atomic(UPDATE_OFFER_FILE,
-                          {"tag": tag, "owners": list(owners),
-                           "offered_at": int(time.time())})
-    except Exception:
-        pass
-
-
-def _clear_update_offer():
-    try:
-        os.remove(UPDATE_OFFER_FILE)
-    except OSError:
-        pass
-
-
-def _load_update_offer():
-    """The update_offer marker as a dict, or {} when missing/corrupt.
-    The marker is {tag, owners, offered_at}; it is written by
-    version-check --notify when an update notice goes out."""
-    try:
-        with open(UPDATE_OFFER_FILE) as f:
-            data = json.load(f)
-        return data if isinstance(data, dict) else {}
-    except Exception:
-        return {}
-
-
-def cmd_update_offer_check(owner_id=None):
-    """Validate the update_offer marker before installing on a bare
-    'yes': the offer must exist, carry a well-formed tag, be younger
-    than UPDATE_OFFER_TTL (24h), and — when the sender is known —
-    name that sender among its owners. Prints UPDATE_OFFER_OK:<tag>
-    (exit 0) only when all of that holds; otherwise prints the
-    reason (UPDATE_OFFER:none | corrupt | bad_tag | expired:<tag> |
-    owner_mismatch) and exits 1. An expired/corrupt/bad-tag marker
-    is cleared on the spot so it can never be acted on later; an
-    owner mismatch is NOT cleared — the offer may still be valid
-    for one of the notified owners. A missing marker file is the
-    normal 'no offer was made' state, not an error in the file."""
-    marker = _load_update_offer()
-    if not marker:
-        if os.path.exists(UPDATE_OFFER_FILE):
-            _clear_update_offer()
-            print("UPDATE_OFFER:corrupt")
-        else:
-            print("UPDATE_OFFER:none")
-        return 1
-    tag = marker.get("tag")
-    if not isinstance(tag, str) or not UPDATE_TAG_RE.match(tag):
-        _clear_update_offer()
-        print("UPDATE_OFFER:bad_tag")
-        return 1
-    try:
-        offered_at = int(marker.get("offered_at"))
-    except (TypeError, ValueError):
-        _clear_update_offer()
-        print("UPDATE_OFFER:corrupt")
-        return 1
-    if int(time.time()) - offered_at > UPDATE_OFFER_TTL:
-        _clear_update_offer()
-        print(f"UPDATE_OFFER:expired:{tag}")
-        return 1
-    if owner_id is not None:
-        owners = marker.get("owners") or []
-        if owner_id not in owners:
-            print("UPDATE_OFFER:owner_mismatch")
-            return 1
-    print(f"UPDATE_OFFER_OK:{tag}")
-    return 0
-
-
-# --- Self-update --------------------------------------------------------------
-# update-to installs a RELEASE tag (never main, never an arbitrary URL):
-# ilink.py always; hook scripts when --hook-dir names the deployed hook
-# directory and the release changed them; AGENTS.md is NEVER applied
-# automatically — a changed contract is downloaded to
-# BRIDGE/AGENTS.md.new for manual sync, and the post-update message must
-# say so (see the worker contract in AGENTS.md). Two phases: download +
-# verify everything first, then swap everything (backups kept as
-# .bak-<tag>). Any verification failure replaces nothing. State files
-# (session, owner, contacts, ledgers, caches) are never touched.
-# A deployment's local BRIDGE override is preserved across the swap
-# (the release file always carries the repo default); see
-# _preserve_bridge.
-UPDATE_RAW_BASE = ("https://raw.githubusercontent.com/gfydfhcf/"
-                   "wechat-ilink-muse-bridge")
-UPDATE_COMPARE_URL = ("https://api.github.com/repos/gfydfhcf/"
-                      "wechat-ilink-muse-bridge/compare")
-UPDATE_RELEASE_URL = ("https://api.github.com/repos/gfydfhcf/"
-                      "wechat-ilink-muse-bridge/releases/tags")
-# Tags update-to accepts: vX.Y.Z with an optional prerelease suffix.
-# Anything else (spaces, '/', '..', '?#', extra segments, bare 'v')
-# is rejected as UPDATE_FAILED:bad_tag before any URL is built.
-UPDATE_TAG_RE = re.compile(r"^v?\d+\.\d+\.\d+(-[0-9A-Za-z.-]+)?$")
-# update-to writes one manifest per install: which tag, which files,
-# which backup holds the pre-update content and its sha256, so
-# rollback can verify the backup it is about to restore.
-UPDATE_MANIFEST_FILE = os.path.join(BRIDGE, "update_manifest.json")
-UPDATE_BACKUP_KEEP = 10  # .bak-* files kept per target; older pruned
-
-
-def _release_sha256(head, filename):
-    """Return the <filename> sha256 published in the release notes
-    for <head>, or None when the notes carry none. Same parsing as
-    _release_ilink_sha256 (case-insensitive label, last match wins),
-    reused so hook scripts and AGENTS.md get the same hash check as
-    ilink.py (review 2026-12-15, H-13)."""
-    rel = _github_get_json(f"{UPDATE_RELEASE_URL}/{head}")
-    body = (rel or {}).get("body") or ""
-    found = re.findall(re.escape(filename) + r"\s+sha256:\s*([0-9a-fA-F]{64})",
-                       body, re.IGNORECASE)
-    if found:
-        return found[-1].lower()
-    return None
-
-
-def _release_ilink_sha256(head):
-    """Return the ilink.py sha256 published in the release notes for
-    <head>, or None when the notes carry none. The notes are the only
-    channel: the compare API lists changed files but no hashes. A
-    line like 'ilink.py sha256: <64 hex>' counts; the label match is
-    case-insensitive, and when the notes carry several such lines
-    the LAST one wins — the release-notes template puts the current
-    version's hash last, so an older hash quoted earlier in a
-    changelog must not shadow it."""
-    return _release_sha256(head, "ilink.py")
-HOOK_SCRIPT_FILES = ("ilink-watch.sh", "ilink-warm-wait.sh",
-                     "ilink-dispatch.sh", "ilink-keeper.sh",
-                     "ilink-pending-watchdog.sh")
-# Watchdog default: the hook runs every ~5s, so a heartbeat older than
-# 30 minutes means ~360 missed runs — a near-zero false-positive
-# signal, checked by a 15-minute cron.
 WATCHDOG_MAX_AGE_MINS = 30
-# Typing-ticket warmup: cached tickets live 9 minutes (540s). A warmup
-# run refreshes a ticket only once it is older than 7 minutes, so a
-# 5-minute cron never double-refreshes inside the TTL.
 WARM_TYPING_MIN_AGE_SECS = 420
-# Hybrid poll daemon (`ilink.py daemon`): the daemon owns long-polling
-# and landing batches; the hook keeps wake/alert/self-check. The daemon
-# writes its own heartbeat (mtime) and a status JSON into the hook
-# state dir every round — the hook reads them to decide whether to
-# skip polling, and the keeper cron watches the systemd unit.
-DAEMON_HEARTBEAT_NAME = "ilink-daemon-heartbeat"
-DAEMON_STATUS_NAME = "ilink-daemon-status.json"
-DAEMON_LOG_NAME = "ilink-daemon.log"
+WATCHDOG_OFF_TTL_SECS = 86400
 DAEMON_COMMIT_PENDING_NAME = "ilink-commit-pending.json"
-DAEMON_HEARTBEAT_STALE_SECS = 60  # hook: heartbeat older than this = daemon dead/wedged
-DAEMON_LOCK_WEDGED_SECS = 120  # hook: driver lock held this long with no
-# heartbeat file at all = daemon wedged, not "just started" (fix4 H-09:
-# the lock file's mtime is the hold start — the hook must not truncate
-# it on open, and the daemon re-stamps it when it acquires the lock)
-DAEMON_STATUS_MAX_AGE_SECS = 120  # hook: daemon status older than this
-# is stale/unknown, never acted on (fix4 M-17)
-DAEMON_PENDING_WAIT_SECS = 2  # poll pause while a batch sits unclaimed
-DAEMON_TOKEN_EXPIRED_SLEEP_SECS = 60  # wait between rounds when logged out
-DAEMON_TOKEN_STALE_SLEEP_SECS = 10  # wait between rounds inside the -14 backoff window
-DAEMON_POLL_ERROR_BACKOFF_MAX_SECS = 30
-DAEMON_LOG_MAX_LINES = 500
-DAEMON_LOCK_RETRIES = 3  # daemon: lock-held start attempts before
-# giving up with exit 2 (fix4 M-16: back off and retry, don't exit on
-# the first held lock — a hook round can hold it ~19s and a long
-# fetch-media round far longer than the 120s wait)
-DAEMON_LOCK_RETRY_DELAYS = (2, 5)  # seconds between lock retries
-WATCHDOG_OFF_TTL_SECS = 86400  # ilink-watchdog-off expires after 24h
-# (fix4 L-13): a forgotten flag must not silence the watchdog forever
-WATCHDOG_DAEMON_STALE_SECS = 300  # watchdog: daemon heartbeat older
-# than this, with a non-"stopped" daemon status on file, means the
-# daemon died without a clean stop (fix4 L-13)
-COMMIT_PENDING_STALE_SECS = 600  # health: a staged commit older than this = broken (BAD), not just a warning
-
-
-# H-13/L-21: GitHub responses are size-capped (streamed, reject
-# over the limit) — the old code did an unbounded read()/json.load()
-# on a URL whose content the release author controls. Raw files
-# (ilink.py, hook scripts, AGENTS.md) cap at 5MB, JSON at 1MB.
-_GITHUB_MAX_TEXT_BYTES = 5 * 1024 * 1024
-_GITHUB_MAX_JSON_BYTES = 1 * 1024 * 1024
-
-
-def _github_read_capped(resp, limit):
-    """Read at most <limit> bytes from <resp>; None when the body
-    is larger (the caller treats it as a failed download)."""
-    chunks = []
-    got = 0
-    while True:
-        try:
-            chunk = resp.read(65536)
-        except TypeError:
-            # Minimal response doubles only offer a no-arg read():
-            # take one whole-body read, then stop.
-            chunk = resp.read()
-            if chunk:
-                got += len(chunk)
-                if got > limit:
-                    return None
-                chunks.append(chunk)
-            break
-        if not chunk:
-            break
-        got += len(chunk)
-        if got > limit:
-            return None
-        chunks.append(chunk)
-    return b"".join(chunks)
-
-
-def _github_get_json(url):
-    """GET a GitHub URL and parse JSON, or None on any failure
-    (including a body over _GITHUB_MAX_JSON_BYTES)."""
-    try:
-        req = urllib.request.Request(
-            url, headers={"User-Agent": "wechat-ilink-muse-bridge"})
-        with urllib.request.urlopen(req, timeout=30) as resp:
-            raw = _github_read_capped(resp, _GITHUB_MAX_JSON_BYTES)
-            if raw is None:
-                return None
-            return json.loads(raw.decode("utf-8"))
-    except Exception:
-        return None
-
-
-def _github_get_text(url):
-    """GET a URL as text, or None on any failure (including a body
-    over _GITHUB_MAX_TEXT_BYTES)."""
-    try:
-        req = urllib.request.Request(
-            url, headers={"User-Agent": "wechat-ilink-muse-bridge"})
-        with urllib.request.urlopen(req, timeout=30) as resp:
-            raw = _github_read_capped(resp, _GITHUB_MAX_TEXT_BYTES)
-            if raw is None:
-                return None
-            return raw.decode("utf-8")
-    except Exception:
-        return None
-
-
-def _extract_version(source):
-    """VERSION = "..." from ilink.py source, or None."""
-    m = re.search(r"^VERSION\s*=\s*\"([^\"]+)\"", source, re.MULTILINE)
-    return m.group(1) if m else None
-
-
-def _verify_python_source(source):
-    """Compile check only (no execution). Returns error string or None."""
-    try:
-        compile(source, "<downloaded>", "exec")
-    except Exception as e:
-        return str(e)
-    return None
-
-
-def _verify_shell_source(source):
-    """bash -n check via a temp file. Returns error string or None."""
-    import subprocess
-    import tempfile
-    try:
-        with tempfile.NamedTemporaryFile("w", suffix=".sh",
-                                         delete=False) as f:
-            f.write(source)
-            tmp = f.name
-        try:
-            r = subprocess.run(["bash", "-n", tmp],
-                               capture_output=True, timeout=30)
-        finally:
-            try:
-                os.remove(tmp)
-            except OSError:
-                pass
-        if r.returncode != 0:
-            return (r.stderr.decode("utf-8", "replace").strip()
-                    or "bash -n failed")
-    except Exception as e:
-        return str(e)
-    return None
-
-
-def _bridge_block(source):
-    """Top-level BRIDGE assignment in <source> as (start, end, text),
-    start/end 1-based line numbers (end exclusive), or None when the
-    source has no such assignment or does not parse. Found with ast
-    so both the single-line production override and the repo's
-    multi-line default are extracted exactly. When the file assigns
-    BRIDGE more than once at top level the LAST assignment wins (it
-    is the value in effect at runtime), and an AnnAssign with a
-    value ('BRIDGE: str = ...') counts as an assignment too."""
-    import ast
-    try:
-        tree = ast.parse(source)
-    except (SyntaxError, ValueError):
-        return None
-    found = None
-    for node in tree.body:
-        target_node = None
-        if isinstance(node, ast.Assign):
-            for t in node.targets:
-                if isinstance(t, ast.Name) and t.id == "BRIDGE":
-                    target_node = node
-        elif isinstance(node, ast.AnnAssign):
-            t = node.target
-            if (isinstance(t, ast.Name) and t.id == "BRIDGE"
-                    and node.value is not None):
-                target_node = node
-        if target_node is not None:
-            lines = source.splitlines(keepends=True)
-            start = target_node.lineno
-            end = (target_node.end_lineno or target_node.lineno) + 1
-            found = (start, end, "".join(lines[start - 1:end - 1]))
-    return found
-
-
-def _bridge_assignment_present_textually(source):
-    """True when <source> textually contains a top-level-looking
-    BRIDGE assignment ('BRIDGE = ...' or 'BRIDGE: ... = ...').
-    Used only to tell 'no BRIDGE here' apart from 'there is one
-    but the file does not parse, so _bridge_block could not read
-    it' — the second case must fail closed, never silently install
-    the repo default over a deployment override."""
-    return re.search(r"(?m)^BRIDGE\s*(?::[^=\n]*)?=", source) is not None
-
-
-def _preserve_bridge(old_source, new_source):
-    """Return (content, preserved, error): <new_source> with its
-    BRIDGE assignment replaced by the old file's, when the old file
-    carries a BRIDGE assignment that differs from the new file's.
-    A missing or unparseable BRIDGE in either file, or identical
-    blocks, means 'nothing to preserve' — the new file installs
-    as-is. This keeps a deployment's local BRIDGE override (e.g. a
-    production path that differs from the repo default) across
-    updates; without it update-to would silently install the repo
-    default and the bridge would look for its session in the wrong
-    directory. A deployment that never customized BRIDGE is
-    unaffected. (If the repo itself ever changes its BRIDGE default,
-    a deployment keeps its old value until the operator edits it —
-    still a working BRIDGE.)
-    Fail-closed: when the old file HAS a BRIDGE assignment but the
-    new file carries none (renamed, moved into a function, dropped),
-    error is 'bridge_missing_in_release' and the update must abort
-    instead of installing a file that points at the wrong data
-    directory. Likewise when the old file textually assigns BRIDGE
-    but does not parse, so the override cannot be extracted safely:
-    error is 'bridge_unparseable'. error is None on the success
-    paths (preserved or nothing to preserve)."""
-    old = _bridge_block(old_source)
-    new = _bridge_block(new_source)
-    if old is None:
-        if _bridge_assignment_present_textually(old_source):
-            return new_source, False, "bridge_unparseable"
-        return new_source, False, None
-    if new is None:
-        return new_source, False, "bridge_missing_in_release"
-    if old[2] == new[2]:
-        return new_source, False, None
-    old_text = old[2]
-    if not old_text.endswith("\n"):
-        old_text += "\n"
-    lines = new_source.splitlines(keepends=True)
-    start, end = new[0], new[1]
-    return ("".join(lines[:start - 1]) + old_text
-            + "".join(lines[end - 1:])), True, None
-
-
-def _collapse_block(block):
-    """A BRIDGE block collapsed to one printable line for the
-    post-update audit lines (BRIDGE_OLD/BRIDGE_NEW); '-' when the
-    file carries no BRIDGE assignment."""
-    if block is None:
-        return "-"
-    return " ".join(block[2].split())[:160]
-
-
-def _copy_file(src, dst):
-    with open(src, "rb") as f_in, open(dst, "wb") as f_out:
-        f_out.write(f_in.read())
-
-
-def _check_contract_without_compare(head, script_path):
-    """Compare-API fallback (review 2026-12-15, M-37): the compare
-    endpoint is down, so fetch AGENTS.md directly from the release
-    and diff it against the local copy next to the running script.
-    Returns (contract_line, new_content_or_None):
-    - changed -> ("CONTRACT:AGENTS.md.new", content) to be staged
-      as BRIDGE/AGENTS.md.new by the caller;
-    - unchanged -> ("CONTRACT:unchanged", None);
-    - cannot tell (download failed, or no local AGENTS.md to diff
-      against) -> ("CONTRACT:unknown:<reason>", None); the caller
-      must print the contract-unknown warning into the success
-      message, not just a stdout tail line."""
-    content = _github_get_text(f"{UPDATE_RAW_BASE}/{head}/AGENTS.md")
-    if content is None:
-        return "CONTRACT:unknown:download-failed", None
-    local = os.path.join(os.path.dirname(os.path.abspath(script_path)),
-                         "AGENTS.md")
-    try:
-        with open(local) as f:
-            old = f.read()
-    except OSError:
-        return "CONTRACT:unknown:no-local-agents-md", None
-    if old == content:
-        return "CONTRACT:unchanged", None
-    return "CONTRACT:AGENTS.md.new", content
-
-
-def cmd_update_to(tag, hook_dir=None, script_path=None):
-    """Install release <tag>. Prints UPDATE_OK:<tag> plus per-file
-    lines, or UPDATE_FAILED:<reason> (with ROLLED_BACK when a post-swap
-    failure restored the backups — or ROLLBACK_INCOMPLETE when the
-    restore itself failed for a file, so a half-restored state is
-    never reported as rolled back). UP_TO_DATE when already on the tag;
-    refuses older tags (never downgrade) and tags with '/' or '..'.
-    script_path defaults to the running script file (tests pass a temp
-    path so the repo file is never touched)."""
-    tag = (tag or "").strip()
-    if not UPDATE_TAG_RE.match(tag):
-        print("UPDATE_FAILED:bad_tag")
-        return 1
-    cmp = _compare_versions(VERSION, tag)
-    if cmp >= 0:
-        if cmp == 0:
-            print("UP_TO_DATE")
-            return 0
-        print("UPDATE_FAILED:not_newer")
-        return 1
-    if script_path is None:
-        script_path = os.path.abspath(__file__)
-    head = tag if tag[:1] in ("v", "V") else "v" + tag
-    base = VERSION if VERSION[:1] in ("v", "V") else "v" + VERSION
-    compare = _github_get_json(f"{UPDATE_COMPARE_URL}/{base}...{head}")
-    changed = set()
-    compare_ok = False
-    if isinstance(compare, dict) and isinstance(compare.get("files"), list):
-        compare_ok = True
-        for f in compare["files"]:
-            name = f.get("filename")
-            if name:
-                changed.add(name)
-    # Phase 1: download + verify everything.
-    plan = []  # (kind, target_path, content)
-    src = _github_get_text(f"{UPDATE_RAW_BASE}/{head}/ilink.py")
-    if src is None:
-        print("UPDATE_FAILED:download")
-        return 1
-    err = _verify_python_source(src)
-    if err:
-        print(f"UPDATE_FAILED:verify:ilink.py:{err[:200]}")
-        return 1
-    file_version = _extract_version(src)
-    if file_version is None or _compare_versions(file_version, tag) != 0:
-        # Also enforces release discipline: a tag whose ilink.py was
-        # not bumped to the tag refuses to install.
-        print("UPDATE_FAILED:verify:version_mismatch")
-        return 1
-    published_hash = _release_ilink_sha256(head)
-    if not published_hash:
-        # Mandatory since round 3: a release that does not publish a
-        # hash refuses to install. Our release process always prints
-        # `ilink.py sha256: <sha256sum>` in the notes (see AGENTS.md),
-        # so a missing hash means the notes are malformed or the tag
-        # was cut by hand — never install unverified code as root.
-        print("UPDATE_FAILED:verify:hash_missing")
-        return 1
-    import hashlib
-    actual_hash = hashlib.sha256(src.encode("utf-8")).hexdigest()
-    if actual_hash != published_hash:
-        print("UPDATE_FAILED:verify:hash_mismatch")
-        return 1
-    # Preserve a deployment's local BRIDGE override (see
-    # _preserve_bridge): the release file always carries the repo
-    # default, and installing it verbatim would move the bridge's
-    # data directory. The hash above was checked on the pristine
-    # download, so re-verify the spliced source before planning it.
-    preserved_bridge = False
-    try:
-        with open(script_path) as f:
-            old_src = f.read()
-    except OSError:
-        old_src = None
-    if old_src is not None:
-        src, preserved_bridge, bridge_err = _preserve_bridge(old_src, src)
-        if bridge_err:
-            # Fail-closed (review 2026-12-15, M-38): the deployment
-            # has a BRIDGE override the release cannot carry over —
-            # installing the repo default would point the bridge at
-            # the wrong data directory and look like a lost login.
-            print(f"UPDATE_FAILED:verify:{bridge_err}")
-            return 1
-        if preserved_bridge:
-            err = _verify_python_source(src)
-            if err:
-                print(f"UPDATE_FAILED:verify:ilink.py:{err[:200]}")
-                return 1
-    plan.append(("ilink.py", script_path, src))
-    script_lines = []
-    if hook_dir and not compare_ok:
-        script_lines.append("SKIPPED:hook-scripts:compare-unavailable")
-    elif hook_dir:
-        for name in HOOK_SCRIPT_FILES:
-            target = os.path.join(hook_dir, name)
-            repo_path = f"examples/muse-hook/{name}"
-            if repo_path not in changed:
-                script_lines.append(f"SKIPPED:{name}:unchanged")
-                continue
-            if not os.path.isfile(target):
-                script_lines.append(f"SKIPPED:{name}:missing")
-                continue
-            content = _github_get_text(
-                f"{UPDATE_RAW_BASE}/{head}/{repo_path}")
-            if content is None:
-                print("UPDATE_FAILED:download")
-                return 1
-            err = _verify_shell_source(content)
-            if err:
-                print(f"UPDATE_FAILED:verify:{name}:{err[:200]}")
-                return 1
-            plan.append((name, target, content))
-    elif compare_ok and any(f"examples/muse-hook/{n}" in changed
-                            for n in HOOK_SCRIPT_FILES):
-        script_lines.append("SKIPPED:hook-scripts:no-hook-dir")
-    contract_line = None
-    if compare_ok and "AGENTS.md" in changed:
-        content = _github_get_text(f"{UPDATE_RAW_BASE}/{head}/AGENTS.md")
-        if content:
-            plan.append(("AGENTS.md.new",
-                         os.path.join(BRIDGE, "AGENTS.md.new"), content))
-            contract_line = "CONTRACT:AGENTS.md.new"
-        else:
-            # Loud but non-fatal: the contract changed but its new
-            # text could not be fetched (a transient failure must not
-            # block an otherwise good update), yet the worker must
-            # not walk away believing the contract is unchanged.
-            print("WARNING: AGENTS.md changed in this release but its "
-                  "download failed; contract NOT updated — sync "
-                  "AGENTS.md manually", file=sys.stderr, flush=True)
-            contract_line = "CONTRACT:AGENTS.md:download-failed"
-    elif not compare_ok:
-        # Compare API down: do not silently skip the contract check
-        # (review 2026-12-15, M-37). Try the direct AGENTS.md diff;
-        # when even that cannot tell, the success message below must
-        # carry the contract-unknown warning.
-        contract_line, agents_content = _check_contract_without_compare(
-            head, script_path)
-        if agents_content is not None:
-            plan.append(("AGENTS.md.new",
-                         os.path.join(BRIDGE, "AGENTS.md.new"),
-                         agents_content))
-    # H-13: hook scripts and AGENTS.md get the same release-notes
-    # hash check as ilink.py (same parser, _release_sha256). A
-    # published hash that mismatches refuses the update; a missing
-    # hash only warns — releases cut before this check publish just
-    # the ilink.py hash, and refusing them would break updates that
-    # are otherwise verified. The notes and the code share one trust
-    # anchor (the GitHub account) either way; see the publisher note
-    # in AGENTS.md — there is no signature yet (sigstore/GPG is a
-    # documented future direction, not implemented here).
-    for kind, target, content in plan:
-        if kind in HOOK_SCRIPT_FILES or kind == "AGENTS.md.new":
-            label = kind if kind in HOOK_SCRIPT_FILES else "AGENTS.md"
-            expected = _release_sha256(head, label)
-            if expected is None:
-                print(f"WARNING: no {label} sha256 published in the "
-                      "release notes; installing unverified against "
-                      "a hash", file=sys.stderr, flush=True)
-                continue
-            actual = hashlib.sha256(content.encode("utf-8")).hexdigest()
-            if actual != expected:
-                print(f"UPDATE_FAILED:verify:{label}:hash_mismatch")
-                return 1
-    # Phase 2: backup + atomic swap, then re-verify from disk.
-    backed = []  # (target, backup_path or None, mode or None)
-    manifest_entries = []  # (kind, target, backup, sha256 of backup)
-    try:
-        for kind, target, content in plan:
-            try:
-                mode = os.stat(target).st_mode & 0o777
-            except OSError:
-                mode = 0o644
-            backup = None
-            if os.path.exists(target):
-                backup = target + f".bak-{head}"
-                with open(target) as f:
-                    old_content = f.read()
-                # Atomic backup (review 2026-12-15, H-11): never
-                # truncate an existing backup in place — write via
-                # _atomic_write (tmp + fsync + rename), so a crash
-                # mid-backup leaves the previous backup intact.
-                # The same helper writes the new file, so the swap
-                # gets the fsync treatment too, and its pid+thread
-                # tmp name removes the fixed '.tmp-update-<pid>'
-                # collision window.
-                _atomic_write(backup,
-                              lambda f, c=old_content: f.write(c),
-                              mode=mode)
-                manifest_entries.append({
-                    "kind": kind, "target": target, "backup": backup,
-                    "sha256": hashlib.sha256(
-                        old_content.encode("utf-8")).hexdigest()})
-            backed.append((target, backup, mode))
-            _atomic_write(target,
-                          lambda f, c=content: f.write(c), mode=mode)
-        with open(script_path) as f:
-            err = _verify_python_source(f.read())
-        if err:
-            raise RuntimeError(f"post-verify ilink.py: {err}")
-        for kind, target, content in plan:
-            if kind in HOOK_SCRIPT_FILES:
-                with open(target) as f:
-                    err = _verify_shell_source(f.read())
-                if err:
-                    raise RuntimeError(f"post-verify {kind}: {err}")
-    except Exception as e:
-        failed = []
-        for target, backup, mode in backed:
-            try:
-                if backup:
-                    os.replace(backup, target)
-                    if mode is not None:
-                        try:
-                            os.chmod(target, mode)
-                        except OSError:
-                            pass
-                else:
-                    os.remove(target)
-            except OSError as restore_err:
-                failed.append(f"{target}:{restore_err}")
-        print(f"UPDATE_FAILED:swap:{e}")
-        if failed:
-            print(f"ROLLBACK_INCOMPLETE:{';'.join(failed)}")
-        else:
-            print("ROLLED_BACK")
-        return 1
-    if manifest_entries:
-        try:
-            _save_json_atomic(UPDATE_MANIFEST_FILE, {
-                "tag": head, "created_at": int(time.time()),
-                "files": manifest_entries})
-        except Exception as e:
-            print(f"WARNING: update manifest not written: {e}",
-                  file=sys.stderr, flush=True)
-    _clear_update_offer()
-    print(f"UPDATE_OK:{head}")
-    old_block = _bridge_block(old_src) if old_src is not None else None
-    new_block = _bridge_block(src)
-    print(f"BRIDGE_OLD:{_collapse_block(old_block)}")
-    print(f"BRIDGE_NEW:{_collapse_block(new_block)}")
-    if contract_line and contract_line.startswith("CONTRACT:unknown"):
-        # Part of the success message itself (M-37): the worker must
-        # not walk away believing the contract is unchanged.
-        print("WARNING:contract-unknown:compare API unavailable and "
-              "AGENTS.md could not be verified; check AGENTS.md "
-              "manually after this update")
-    for kind, target, content in plan:
-        if kind == "AGENTS.md.new":
-            continue
-        print(f"UPDATED:{kind}")
-    if preserved_bridge:
-        print("PRESERVED:BRIDGE")
-    for line in script_lines:
-        print(line)
-    if contract_line:
-        print(contract_line)
-    if not compare_ok:
-        print("COMPARE:unavailable")
-    for kind, target, content in plan:
-        if kind == "AGENTS.md.new":
-            continue
-        pruned = _prune_backups(target)
-        if pruned:
-            print(f"PRUNED_BACKUPS:{kind}:{pruned}")
-    return 0
+COMMIT_PENDING_STALE_SECS = 600
 
 
 def load_contacts():
@@ -2297,7 +1358,7 @@ def load_contacts():
 
 
 def save_contacts(c):
-    os.makedirs(BRIDGE, exist_ok=True)
+    _ensure_private_dir(BRIDGE)
     _atomic_write(CONTACTS_FILE, lambda f: json.dump(c, f))
 
 
@@ -2598,7 +1659,7 @@ def save_seen(ids, keep=SEEN_CAP):
     own early ids before the cursor is even written, or a failed
     cursor write followed by a redelivery would slip past the filter
     and duplicate replies."""
-    os.makedirs(BRIDGE, exist_ok=True)
+    _ensure_private_dir(BRIDGE)
     _atomic_write(SEEN_FILE, lambda f: json.dump(ids[-keep:], f))
 
 
@@ -2662,30 +1723,27 @@ class OwnerConfigError(Exception):
 
 
 def load_owner_ids():
-    """The owner allowlist: owner.json's `owner_ids` (several accounts of
-    the same human are fine), falling back to the legacy single
-    `owner_id`. A missing/empty owner.json yields an EMPTY set and poll
-    then denies everyone — deny-by-default is deliberate: the bot holds
-    the owner's memories and tools, so an unconfigured bridge must fail
-    closed, not open. A present-but-unreadable file raises
-    OwnerConfigError instead: callers on the poll/commit path fail
-    closed on it (no cursor advance), while recovery paths (re-bind)
-    may treat it as unbound."""
+    """The owner allowlist: owner.json's `owner_ids` (plus legacy `owner_id`)
+    combined with local-only `security.extra_allowed_user_ids` from config.
+    A missing/empty allowlist yields an empty set (fail-closed: deny everyone).
+    A present-but-unreadable owner.json raises OwnerConfigError (fail-closed,
+    cursor does not advance)."""
+    extra = {str(i) for i in (CONFIG.get("extra_allowed_user_ids") or []) if i}
     try:
         with open(os.path.join(BRIDGE, "owner.json")) as f:
             data = json.load(f)
     except FileNotFoundError:
-        return set()
+        return extra
     except (OSError, ValueError) as e:
         raise OwnerConfigError(f"owner.json unreadable: {e}")
     if not isinstance(data, dict):
         raise OwnerConfigError("owner.json must be an object")
-    ids = data.get("owner_ids") or []
-    if not isinstance(ids, list):
+    ids = list(data.get("owner_ids") or [])
+    if not isinstance(data.get("owner_ids") or [], list):
         raise OwnerConfigError("owner.json owner_ids must be a list")
     if data.get("owner_id"):
         ids.append(data["owner_id"])
-    return {str(i) for i in ids if i}
+    return {str(i) for i in ids if i} | extra
 
 
 def _owner_ids_lenient():
@@ -2737,16 +1795,9 @@ def note_unknown_sender(from_id):
 # BIND_TIMEOUT (exit 3) so the deploying agent can remind the human and run
 # bind again — an unattended, indefinitely open "first come wins" mode
 # would let a stranger seize a bridge whose owner file was lost.
-BIND_DEFAULT_SECONDS = 600
-BIND_CLAIM_MAX_AGE_SECS = 24 * 3600  # a claim older than this is stale:
-# a re-run after a day resumes nothing — the deployer opens a fresh
-# window instead of adopting a day-old first sender.
-WELCOME_MESSAGES = [
-    "欢迎使用 WeChat iLink Muse Bridge！",
-    "绑定成功，当前微信账号已设为 Owner。今后只有 Owner 以及你手动批准的账号可以与我聊天。",
-    "现在可以直接给我发送消息了。",
-    "顺便问一句：要不要订阅本项目的更新提醒？有新版时我会在微信上告诉你。回复「订阅」就开通，随时回「取消订阅」就能关。",
-]
+BIND_DEFAULT_SECONDS = CONFIG["bind_window_seconds"]
+BIND_CLAIM_MAX_AGE_SECS = 24 * 3600
+WELCOME_MESSAGES = list(CONFIG["welcome_messages"])
 
 
 def _owner_path():
@@ -2917,11 +1968,7 @@ def _deliver_pending_welcome(token):
     claim = str(state.get("claim_id") or state.get("claimed_at") or "bind")
     sent = int(state.get("welcome_sent") or 0)
     while sent < len(WELCOME_MESSAGES):
-        client_id = f"muse-wechat-bind-{claim}-{sent}"
-        # Welcome bubbles are recorded in the send ledger (round 4,
-        # M-14), keyed deterministically like their client_id: a
-        # re-run after a crash skips bubbles the ledger already
-        # shows as sent instead of relying only on bind_state.
+        client_id = _make_client_id(f"bind-{claim}-{sent}")
         wkey = f"welcome:{claim}:{sent}"
         try:
             if _check_send_ledger(wkey) is not None:
@@ -2930,20 +1977,14 @@ def _deliver_pending_welcome(token):
                 save_bind_state(state)
                 continue
         except LedgerCorrupt:
-            # A corrupt ledger must not block the welcome itself:
-            # the client_id is deterministic, so a re-send is
-            # deduped by the server; the ledger just loses the
-            # audit trail for this bubble.
             pass
         ok, code = _send_welcome_segment(owner_id, ctx,
                                          WELCOME_MESSAGES[sent], token,
                                          client_id)
         if code == -14:
-            # Same 1-hour stale window as the send commands (round
-            # 4, L-07): a -14 inside the window is TOKEN_STALE, not
-            # a hard TOKEN_EXPIRED.
             return _report_token_status()
         if not ok:
+            _log_event("bind_welcome", status="error", code=f"segment_{sent + 1}")
             print(f"BIND_WELCOME_FAILED:{sent + 1}")
             return 1
         try:
@@ -2952,9 +1993,6 @@ def _deliver_pending_welcome(token):
                                    text_hash=_send_text_hash(
                                        WELCOME_MESSAGES[sent]))
         except Exception as e:
-            # Ledger is an audit trail here, not the progress record
-            # (bind_state already tracks welcome_sent): warn and
-            # continue rather than failing the bind over it.
             _audit_send("send", owner_id, client_id, "ledger_error",
                         error=type(e).__name__)
             print(f"BIND_WELCOME_LEDGER_WARN:{type(e).__name__}",
@@ -2963,11 +2001,6 @@ def _deliver_pending_welcome(token):
         state["welcome_sent"] = sent
         save_bind_state(state)
     commit = state.get("commit") or {}
-    # Seen first, cursor second (same rule as _commit_payload): if the
-    # seen ids cannot be recorded, the batch must NOT be committed —
-    # the binding message would otherwise be lost without its id being
-    # recorded. The claim state is left in place so a re-run resumes
-    # and retries the commit instead of re-binding.
     if not mark_seen(commit.get("ids") or []):
         print("BIND_COMMIT_FAILED:seen")
         return 1
@@ -2975,34 +2008,29 @@ def _deliver_pending_welcome(token):
         s = load_session()
         s["cursor"] = commit["cursor"]
         save_session(s)
-    # The welcome is fully delivered: open the 24h subscribe-question
-    # window. The worker interprets an affirmative owner reply inside
-    # the window as opting in (see the worker contract in AGENTS.md);
-    # the marker is inert after expiry and is cleared by any
-    # subscribe/unsubscribe decision.
-    _write_subscribe_ask(owner_id)
     clear_bind_state()
+    _log_event("bind_complete", status="ok")
     print(f"BIND_OK:{owner_id}")
     return 0
 
 
-def _acquire_bind_driver_lock(state_dir, timeout=120):
+BIND_DRIVER_LOCK_TIMEOUT = 120
+
+
+def _acquire_bind_driver_lock(state_dir, timeout=None):
     """Driver lock for a bind window (shared ilink-driver.lock).
 
-    Bind must be the ONLY poller while it runs: a concurrent driver
-    would consume the binding message first and turn it away as a
-    stranger's, advancing the cursor past it. Returns the open lock
-    file (keep it for the whole window) or None when a resident
-    driver holds the lock. Fails fast when the daemon heartbeat is
-    fresh — a resident daemon never releases the lock, so waiting is
-    pointless. Otherwise the holder is a hook round (releases every
-    ~19s): wait for the gap, bounded by `timeout`, like the daemon's
-    own startup. Raises OSError when the lock cannot be created
-    (fail-closed: bind must not poll without the lock)."""
+    Bind must be the ONLY poller while it runs so a concurrent hook round
+    cannot consume the binding message first. Raises OSError when the lock
+    cannot be created (fail-closed)."""
+    if timeout is None:
+        timeout = BIND_DRIVER_LOCK_TIMEOUT
     if fcntl is None:
         raise OSError("fcntl unavailable on this platform")
+    _ensure_private_dir(state_dir)
     path = os.path.join(state_dir, "ilink-driver.lock")
-    f = open(path, "w")
+    fd = os.open(path, os.O_CREAT | os.O_RDWR, _file_mode())
+    f = os.fdopen(fd, "a")
     try:
         fcntl.flock(f, fcntl.LOCK_EX | fcntl.LOCK_NB)
         return f
@@ -3011,52 +2039,24 @@ def _acquire_bind_driver_lock(state_dir, timeout=120):
     except OSError:
         f.close()
         raise
-    # Held. A fresh daemon heartbeat means the holder is the resident
-    # daemon — waiting out a holder that never releases is pointless.
-    hb = os.path.join(state_dir, DAEMON_HEARTBEAT_NAME)
-    try:
-        fresh = (os.path.exists(hb)
-                 and time.time() - os.path.getmtime(hb) < 60)
-    except OSError:
-        fresh = False
     f.close()
-    if fresh:
-        return None
     return _daemon_acquire_driver_lock(state_dir, timeout=timeout)
 
 
-def cmd_bind(wait_secs=BIND_DEFAULT_SECONDS, force=False):
+def cmd_bind(wait_secs=None, force=False):
     """Open one owner-binding window and wait for the first message.
 
-    Binding is the ONLY poller while it runs: it holds the shared
-    driver lock (ilink-driver.lock) for the whole window, so neither
-    the hook nor the daemon can consume the binding message first and
-    turn it away as a stranger's. When a resident daemon holds the
-    lock, bind refuses fast (BIND_DRIVER_RUNNING) — stop the daemon
-    first, then re-run bind and send a fresh message.
-
-    M-05: a corrupt owner.json is NOT 'unbound'. Opening a fresh
-    window while the allowlist is unreadable would let the first
-    sender seize the bridge, so bind refuses with
-    BIND_OWNER_CONFIG_ERROR unless the operator passes --force after
-    inspecting the file. Resuming a live claim (crash between the
-    claim write and owner.json) is still allowed: the claim, not a
-    fresh window, decides the owner there.
-
-    Binding state machine (bind_state.json is the source of truth):
-    the claim is written FIRST, owner.json second. A crash between
-    the two leaves a claim naming an owner with no owner.json yet; a
-    re-run finishes the claim instead of dropping it. A crash after
-    owner.json leaves claim + owner; a re-run resumes the welcome.
-    Claims older than BIND_CLAIM_MAX_AGE_SECS are stale and cleared.
-    The binding batch is committed (seen first, cursor second) only
-    after the welcome completes.
+    Binding window defaults to CONFIG['bind_window_seconds'] (600s / 10 min).
+    After binding, owner.json contains only the single bound owner; additional
+    allowlist entries can only be added by editing local configuration files,
+    never via WeChat messages.
 
     Exit codes: 0 bound (or already bound), 1 error / welcome pending,
-    2 token expired, 3 window timed out (remind the human, run again),
-    4 another bind window is already open,
+    2 token expired, 3 window timed out, 4 another bind window is open,
     5 a driver already holds the polling lock.
     """
+    if wait_secs is None:
+        wait_secs = CONFIG.get("bind_window_seconds", BIND_DEFAULT_SECONDS)
     owners = _owner_ids_lenient()
     if owners and not load_bind_state():
         primary = sorted(owners)[0]
@@ -3068,7 +2068,6 @@ def cmd_bind(wait_secs=BIND_DEFAULT_SECONDS, force=False):
         return 4
     driver_lock = None
     try:
-        # Re-check under the lock: another window may have just finished.
         owners = _owner_ids_lenient()
         state = load_bind_state()
         s = load_session()
@@ -3076,28 +2075,20 @@ def cmd_bind(wait_secs=BIND_DEFAULT_SECONDS, force=False):
         if not token:
             print("NO_TOKEN")
             return 1
-        # Become the only poller BEFORE resuming a claim or opening a
-        # window: both paths commit a cursor, and a concurrent driver
-        # could consume the binding batch first.
         try:
             driver_lock = _acquire_bind_driver_lock(_daemon_state_dir())
         except OSError as e:
             print(f"BIND_DRIVER_LOCK_ERROR:{e}")
             return 1
         if driver_lock is None:
-            print("BIND_DRIVER_RUNNING:stop the driver first "
-                  "(systemctl stop ilink-daemon), then re-run bind "
-                  "and send a fresh message")
+            print("BIND_DRIVER_RUNNING:stop the running hook driver first, "
+                  "then re-run bind and send a fresh message")
             return 5
         if state and state.get("owner_id"):
-            # A claim exists: resume it. The claim may predate
-            # owner.json (crash between the two writes) or follow it
-            # (crash during/after the welcome) — either way the claim
-            # is the source of truth; finish it instead of dropping it.
             claimed_at = int(state.get("claimed_at") or 0)
             if claimed_at and (time.time() - claimed_at
                                > BIND_CLAIM_MAX_AGE_SECS):
-                clear_bind_state()  # stale claim: open a fresh window
+                clear_bind_state()
             else:
                 if state["owner_id"] not in owners:
                     save_owner(state["owner_id"])
@@ -3107,17 +2098,13 @@ def cmd_bind(wait_secs=BIND_DEFAULT_SECONDS, force=False):
             print(f"ALREADY_BOUND:{sorted(owners)[0]}")
             return 0
 
-        # M-05: no live claim and no readable owner list — if the
-        # file exists but is corrupt, refuse to open a fresh window:
-        # the first sender in it would become owner. The operator
-        # must inspect/restore owner.json first, or pass --force
-        # explicitly (having accepted that the old allowlist is gone).
         if _owner_file_corrupt() and not force:
             print("BIND_OWNER_CONFIG_ERROR: owner.json exists but is "
                   "unreadable; inspect or restore it first, or "
                   "re-run with --force", flush=True)
             return 1
         wait_secs = max(0, int(wait_secs))
+        _log_event("bind_window_open", status="ok", code=f"window_{wait_secs}s")
         print(f"BIND_WAITING:{wait_secs}", flush=True)
         deadline = time.time() + wait_secs
         buf = s.get("cursor", "")
@@ -3150,14 +2137,8 @@ def cmd_bind(wait_secs=BIND_DEFAULT_SECONDS, force=False):
                 elif sender == winner:
                     winner_ctx = m.get("context_token") or winner_ctx
                 else:
-                    # Same batch, different sender: too late — the first
-                    # sender wins; this one joins the approval queue.
                     note_unknown_sender(sender)
             if winner is None:
-                # Nothing claimable in this batch: commit it and keep
-                # waiting, so the normal driver never replays it later.
-                # Seen first, cursor second; a failed seen write leaves
-                # the cursor alone so the batch is re-fetched.
                 if new_buf != buf or new_ids:
                     if mark_seen(new_ids):
                         if new_buf and _json_file_readable(SESSION_FILE):
@@ -3168,11 +2149,6 @@ def cmd_bind(wait_secs=BIND_DEFAULT_SECONDS, force=False):
                         print("BIND_COMMIT_FAILED:seen",
                               file=sys.stderr, flush=True)
                 continue
-            # Claim first (bind_state), owner second: the claim is the
-            # source of truth — a crash between the two writes is
-            # resumed by the next run instead of losing the welcome.
-            # Once owner.json exists the window is closed to everyone
-            # else, whatever happens next.
             source_id = next(
                 (str(m.get("message_id")) for m in fresh
                  if m.get("from_user_id") == winner
@@ -3188,14 +2164,10 @@ def cmd_bind(wait_secs=BIND_DEFAULT_SECONDS, force=False):
             })
             save_owner(winner)
             if winner_ctx:
-                # A corrupt contacts file is left alone (the winner's
-                # token refreshes on their next inbound message);
-                # overwriting it would wipe every cached token.
-                # Merge, not replace: the winner may already hold a
-                # cached typing_ticket worth keeping.
                 _contacts_merge({winner: {"context_token": winner_ctx,
                                           "updated_at": int(time.time())}})
             return _deliver_pending_welcome(token)
+        _log_event("bind_window_timeout", status="error", code="timeout")
         print("BIND_TIMEOUT")
         return 3
     finally:
@@ -3267,7 +2239,7 @@ def load_session():
 
 
 def save_session(s):
-    os.makedirs(BRIDGE, exist_ok=True)
+    _ensure_private_dir(BRIDGE)
     _atomic_write(SESSION_FILE, lambda f: json.dump(s, f))
 
 
@@ -3295,7 +2267,7 @@ def _print_qrcode(data):
         m = re.search(r"data:image/(\w+)", header)
         ext = m.group(1) if m else "png"
         path = os.path.join(BRIDGE, f"qrcode.{ext}")
-        os.makedirs(BRIDGE, exist_ok=True)
+        _ensure_private_dir(BRIDGE)
         # A QR code IS a login credential (scanning it logs in as the
         # bot): create it 0600 from the start, and tighten a
         # pre-existing file too.
@@ -3380,7 +2352,7 @@ def _follow_login_redirect(redirect):
                     redirect, allowed_hosts=("ilinkai.weixin.qq.com",)):
                 return {}
             req = urllib.request.Request(redirect, method="GET")
-            with urllib.request.urlopen(req, timeout=35) as resp:
+            with _API_OPENER.open(req, timeout=35) as resp:
                 return json.loads(resp.read().decode())
         return api("GET", redirect, timeout=35)
     except Exception:
@@ -3634,171 +2606,145 @@ def _poll_round():
         # file is fixed (review 2026-12-10, round 3).
         return "owner_config_error", {"error": str(e)}
     filtered_senders = []
+    ignored_non_text = 0
     msgs = []
-    contacts_updates = {}  # L1: collect token refreshes; one locked
-    # read-modify-write (_contacts_merge) applies them after the loop,
-    # instead of a load at round start + save at round end across it.
-    quote_cache = None  # L2: lazy — loaded on the first ref_msg, not every round
+    contacts_updates = {}
+    quote_enabled = bool(CONFIG.get("quote_cache_enabled", False))
+    text_only = bool(CONFIG.get("text_only", True))
+    media_enabled = bool(CONFIG.get("media_download_enabled", False))
+    reject_strangers = bool(CONFIG.get("reject_strangers", True))
+    quote_cache = None
     pending_entries = {}
     pending_svr = {}
-    echo_ids = set()  # bot message_ids echoed back this round (delivery confirmations)
+    echo_ids = set()
     for m in fresh:
         if m.get("message_type") == 2:
-            # The bot's own words echoed back: cache only, never queue.
-            # No media download here: a descriptor is enough for a
-            # future quote lookup, and the send path already records
-            # the full text of bot messages it sent.
-            parts = []
-            kinds = []
-            for item in m.get("item_list") or []:
-                t = item.get("type") or 0
-                if t == 1:
-                    tx = (item.get("text_item") or {}).get("text", "")
-                    if tx:
-                        parts.append(tx)
-                        kinds.append("text")
-                elif t in (2, 4, 5):
-                    parts.append(_quote_media_descriptor(t, item))
-                    kinds.append(ITEM_TYPE_NAMES.get(t, "text"))
-            if parts and m.get("message_id"):
-                pending_entries[str(m["message_id"])] = {
-                    "text": "\n".join(parts), "kind": kinds[0],
-                    "from": "bot", "at": int(time.time())}
+            if quote_enabled:
+                parts = []
+                kinds = []
+                for item in m.get("item_list") or []:
+                    t = item.get("type") or 0
+                    if t == 1:
+                        tx = (item.get("text_item") or {}).get("text", "")
+                        if tx:
+                            parts.append(tx)
+                            kinds.append("text")
+                    elif t in (2, 4, 5):
+                        parts.append(_quote_media_descriptor(t, item))
+                        kinds.append(ITEM_TYPE_NAMES.get(t, "text"))
+                if parts and m.get("message_id"):
+                    pending_entries[str(m["message_id"])] = {
+                        "text": "\n".join(parts), "kind": kinds[0],
+                        "from": "bot", "at": int(time.time())}
             if m.get("message_id"):
-                # Echo of a message this bot sent: the delivery
-                # confirmation signal (issue #8, item 3). The id alone
-                # confirms it, even when the item list is empty.
                 echo_ids.add(str(m["message_id"]))
             continue
-        if m.get("message_type") != 1:  # 只要用户发来的消息
+        if m.get("message_type") != 1:
             continue
         from_id = m.get("from_user_id")
         if from_id is not None:
             from_id = str(from_id)
-        if from_id not in owners:
-            # Owner allowlist (code-enforced): a stranger's message is
-            # never queued, never wakes the worker and never lands in
-            # the contacts cache. Its id stays in new_ids, so the commit
-            # step still advances past it — the server will not redeliver
-            # it and the queue cannot jam on it. The sender is noted in
-            # unknown_senders.json for manual approval (e.g. the owner
-            # messaging from a second account).
+        if reject_strangers and from_id not in owners:
             if from_id:
                 note_unknown_sender(from_id)
                 filtered_senders.append(from_id)
+            _log_event("inbound_stranger", status="denied", code="not_in_allowlist")
             continue
         ctx = m.get("context_token")
         if from_id and ctx:
-            # Collected, not written here: _contacts_merge applies
-            # them under the contacts lock after the loop. Merge,
-            # don't replace: the entry may also carry a cached
-            # typing_ticket, which a whole-entry overwrite would drop
-            # on every inbound message (forcing a getconfig re-fetch
-            # exactly when typing is needed most).
             contacts_updates.setdefault(from_id, {}).update(
                 {"context_token": ctx, "updated_at": int(time.time())})
         cache_parts = []
         cache_kinds = []
-        media_pending = False  # this message carries media awaiting fetch
+        media_pending = False
         for item in m.get("item_list") or []:
             t = item.get("type") or 0
             kind = ITEM_TYPE_NAMES.get(t, f"unknown_{t}")
+            if t != 1 and (text_only or not media_enabled):
+                # Pure text forwarder default: ignore image/file/voice/video/unknown,
+                # record only time, type, and ignored status (never body or filename),
+                # and never download media.
+                ignored_non_text += 1
+                _log_event("inbound_message", status="ignored", msg_type=kind,
+                           code="text_only" if text_only else "media_download_disabled")
+                continue
             entry = {"from_user_id": from_id, "context_token": ctx, "kind": kind,
                      "message_id": m.get("message_id")}
             if t == 1:  # TEXT
                 entry["text"] = (item.get("text_item") or {}).get("text", "")
-                if entry["text"]:
+                if quote_enabled and entry["text"]:
                     cache_parts.append(entry["text"])
                     cache_kinds.append("text")
-            elif t == 3:  # VOICE: 可能带语音转写文本
+                _log_event("inbound_message", status="ok", msg_type="text")
+            elif t == 3:  # VOICE (only reachable when text_only=False and media_download_enabled=True)
                 entry["text"] = (item.get("voice_item") or {}).get("text", "")
                 entry["voice_duration_ms"] = (item.get("voice_item") or {}).get("playtime", 0)
-                if entry["text"]:
+                if quote_enabled and entry["text"]:
                     cache_parts.append(entry["text"])
                     cache_kinds.append("voice")
-                # Deferred download (review 2026-12-10, P1): the raw
-                # descriptor rides along; fetch-media downloads it
-                # after the batch is landed and committed.
                 entry["media_status"] = "pending"
                 entry["media_item"] = item
                 entry["media_type"] = t
                 media_pending = True
-            elif t in (2, 4, 5):  # IMAGE / FILE / VIDEO
+                _log_event("inbound_message", status="ok", msg_type="voice")
+            elif t in (2, 4, 5):  # IMAGE / FILE / VIDEO (only when text_only=False & media enabled)
                 if t == 4:
                     entry["file_name"] = (item.get("file_item") or {}).get("file_name", "")
-                cache_parts.append(_quote_media_descriptor(t, item))
-                cache_kinds.append(ITEM_TYPE_NAMES.get(t, "text"))
-                # Deferred download (review 2026-12-10, P1): see the
-                # voice branch above.
+                if quote_enabled:
+                    cache_parts.append(_quote_media_descriptor(t, item))
+                    cache_kinds.append(ITEM_TYPE_NAMES.get(t, "text"))
                 entry["media_status"] = "pending"
                 entry["media_item"] = item
                 entry["media_type"] = t
                 media_pending = True
+                _log_event("inbound_message", status="ok", msg_type=kind)
             else:
-                # Unknown item type: never drop silently. The worker
-                # must at least see that something arrived; the id
-                # still flows into the commit block, so the cursor
-                # advances exactly as before — only the loss is fixed.
-                entry["text"] = f"[未知消息类型 {t}]"
-            ref_msg = item.get("ref_msg")
-            if isinstance(ref_msg, dict) and ref_msg:
-                ref_item = ref_msg.get("message_item") or {}
-                if ref_item.get("msg_id"):
-                    entry["ref_msg_id"] = str(ref_item["msg_id"])
-                if ref_msg.get("svr_id"):
-                    entry["ref_svr_id"] = str(ref_msg["svr_id"])
+                ignored_non_text += 1
+                _log_event("inbound_message", status="ignored", msg_type=kind, code="unsupported_type")
+                continue
+            if quote_enabled:
+                ref_msg = item.get("ref_msg")
+                if isinstance(ref_msg, dict) and ref_msg:
+                    ref_item = ref_msg.get("message_item") or {}
                     if ref_item.get("msg_id"):
-                        # Learn the svr -> msg mapping for later quotes
-                        # that carry only svr_id.
-                        pending_svr[str(ref_msg["svr_id"])] = str(ref_item["msg_id"])
-                if ref_msg.get("title"):
-                    entry["quoted_title"] = ref_msg["title"]
-                if quote_cache is None:
-                    quote_cache = _load_quote_cache()
-                resolved, fragment = _quote_resolve(
-                    quote_cache, pending_entries, pending_svr, ref_msg)
-                if resolved:
-                    if resolved.get("text"):
-                        entry["quoted_text"] = resolved["text"]
-                    entry["quoted_kind"] = resolved.get("kind", "text")
-                    if resolved.get("media_path"):
-                        entry["quoted_media_path"] = resolved["media_path"]
-                if fragment:
-                    entry["quoted_fragment"] = fragment
+                        entry["ref_msg_id"] = str(ref_item["msg_id"])
+                    if ref_msg.get("svr_id"):
+                        entry["ref_svr_id"] = str(ref_msg["svr_id"])
+                        if ref_item.get("msg_id"):
+                            pending_svr[str(ref_msg["svr_id"])] = str(ref_item["msg_id"])
+                    if ref_msg.get("title"):
+                        entry["quoted_title"] = ref_msg["title"]
+                    if quote_cache is None:
+                        quote_cache = _load_quote_cache()
+                    resolved, fragment = _quote_resolve(
+                        quote_cache, pending_entries, pending_svr, ref_msg)
+                    if resolved:
+                        if resolved.get("text"):
+                            entry["quoted_text"] = resolved["text"]
+                        entry["quoted_kind"] = resolved.get("kind", "text")
+                        if resolved.get("media_path"):
+                            entry["quoted_media_path"] = resolved["media_path"]
+                    if fragment:
+                        entry["quoted_fragment"] = fragment
             msgs.append(entry)
-        if (cache_parts or media_pending) and m.get("message_id"):
-            # No media_path yet: fetch-media patches it into the cache
-            # entry (by message_id) when the download lands, so a later
-            # quote of this message still resolves its media.
+        if quote_enabled and (cache_parts or media_pending) and m.get("message_id"):
             cache_entry = {"text": "\n".join(cache_parts),
                            "kind": cache_kinds[0] if cache_kinds else "text",
                            "from": "user", "at": int(time.time())}
             pending_entries[str(m["message_id"])] = cache_entry
-    if pending_entries or pending_svr:
+    if quote_enabled and (pending_entries or pending_svr):
         _quote_cache_upsert(pending_entries, pending_svr)
     if contacts_updates:
-        # One locked read-modify-write; _contacts_merge also keeps
-        # the corrupt-file guard (skip the save, file stays for
-        # inspection, tokens refresh on the next inbound message).
-        # Fix4 H-04: a disk failure here must not kill the round or
-        # the daemon — contacts are best-effort (like the quote
-        # cache) and refresh on the next inbound message.
         try:
             _contacts_merge(contacts_updates)
         except Exception as e:
             print(f"CONTACTS_MERGE_FAILED:{type(e).__name__}: {e}",
                   file=sys.stderr)
-    # Async echo check (issue #8, item 3): confirm sent messages
-    # against this round's echoes; never raises, never resends.
     _check_delivery_pending(echo_ids)
-    # Two-phase commit: do NOT advance the cursor or record seen ids
-    # here. The caller (hook script / daemon) queues the batch durably,
-    # then submits the commit block below via `ilink.py commit`. A crash
-    # before that simply re-fetches the same batch next poll — messages
-    # may duplicate, but they are never lost.
     return ("ok", {"msgs": msgs,
                     "filtered": {"dropped": len(filtered_senders),
-                                 "senders": sorted(set(filtered_senders))},
+                                 "senders": sorted(set(filtered_senders)),
+                                 "ignored_non_text": ignored_non_text},
                     "commit": {"cursor": new_buf, "ids": new_ids}})
 
 
@@ -3902,7 +2848,7 @@ def cmd_commit():
 
 def _send_raw(to_user_id, context_token, text, token, client_id=None):
     if client_id is None:
-        client_id = f"muse-wechat-{secrets.token_hex(16)}"
+        client_id = _make_client_id()
     body = {
         "msg": {
             "from_user_id": "",
@@ -3919,45 +2865,30 @@ def _send_raw(to_user_id, context_token, text, token, client_id=None):
     return api("POST", "ilink/bot/sendmessage", body, token=token, timeout=40)
 
 
-# --- Send audit log + idempotency ledger ------------------------------------
-# The 2026-10-23 duplicate-send diagnosis showed the failure mode is a
-# second, independent send invocation (fresh client_id), which server-side
-# client_id dedupe cannot stop. The audit log makes the next incident
-# provable in minutes; the ledger makes a repeated invocation with the
-# same key a no-op. Neither file ever carries message text or tokens —
-# only ids, outcomes and error type names.
-
 def _audit_send(direction, to_user_id, client_id, result, error=None,
                 attempt=1, elapsed_ms=None):
-    """Append one JSON line to the send audit log. Never raises: a logging
-    failure must not change the outcome of the send itself."""
+    """Append one JSON line to the send audit log (never message text or tokens).
+    Rotates by size and prunes records older than log_retention_days (<= 7d).
+    Never raises."""
     try:
-        entry = {"ts": int(time.time()), "direction": direction,
+        now = int(time.time())
+        entry = {"ts": now, "direction": direction,
                  "to": to_user_id, "client_id": client_id,
                  "result": result, "attempt": attempt}
         if error:
             entry["error"] = error
         if elapsed_ms is not None:
             entry["elapsed_ms"] = elapsed_ms
-        # Created 0600 from the first byte (round 4, L-03): os.open with
-        # mode 0600 applies at creation, so there is no 0644 window
-        # between open("a") and a later chmod. The chmod below is kept
-        # for files created before this change (e.g. by an older
-        # version) that may still be 0644.
+        _ensure_private_dir(os.path.dirname(os.path.abspath(SEND_AUDIT_FILE)))
+        mode = _file_mode()
         fd = os.open(SEND_AUDIT_FILE,
-                     os.O_WRONLY | os.O_CREAT | os.O_APPEND, 0o600)
+                     os.O_WRONLY | os.O_CREAT | os.O_APPEND, mode)
         with os.fdopen(fd, "a") as f:
             f.write(json.dumps(entry, ensure_ascii=False) + "\n")
         try:
-            os.chmod(SEND_AUDIT_FILE, 0o600)
+            os.chmod(SEND_AUDIT_FILE, mode)
         except Exception:
             pass
-        # Trim race (round 4, L-06): this read-then-rewrite trim runs
-        # without a lock, so concurrent writers can lose each other's
-        # rows. That is accepted and documented: the audit log is
-        # best-effort evidence, never a correctness gate for sending,
-        # and holding a lock across a trim would risk blocking sends
-        # on logging. Rows lost here never change a send outcome.
         try:
             with open(SEND_AUDIT_FILE) as f:
                 lines = f.readlines()
@@ -3965,7 +2896,9 @@ def _audit_send(direction, to_user_id, client_id, result, error=None,
             return
         if len(lines) > SEND_AUDIT_CAP:
             _atomic_write(SEND_AUDIT_FILE,
-                          lambda f: f.writelines(lines[-SEND_AUDIT_CAP:]))
+                          lambda f: f.writelines(lines[-SEND_AUDIT_CAP:]),
+                          mode=mode)
+        _rotate_and_prune_log(SEND_AUDIT_FILE, is_jsonl=True, now=now)
     except Exception:
         pass
 
@@ -4494,7 +3427,7 @@ def _resolve_send_intent(key, to=None, kind=None, text_hash=None):
                 _audit_send("ledger", to or ent.get("to") or "",
                             ent["client_id"], "unknown_status_reuse")
                 return ent["client_id"], False
-        client_id = f"muse-wechat-{secrets.token_hex(16)}"
+        client_id = _make_client_id()
         book = _prune_send_ledger(book, now, keep_unconfirmed=True)
         entry = {"client_id": client_id, "at": now, "status": "intent"}
         if to is not None:
@@ -4621,16 +3554,35 @@ def _validate_send_text(text):
     return None
 
 
+def _check_outbound_allowlist(to_user_id, direction):
+    """Fail-closed outbound allowlist check: refuse sending to any recipient
+    not in owner.json (or local extra_allowed_user_ids) when
+    security.enforce_outbound_allowlist is enabled (default True)."""
+    if not CONFIG.get("enforce_outbound_allowlist", True):
+        return True
+    try:
+        owners = load_owner_ids()
+    except OwnerConfigError as e:
+        _audit_send(direction, to_user_id, None, "refused",
+                    error="owner_config_error")
+        _log_event("outbound_send", status="error", code="owner_config_error")
+        print(f"OWNER_CONFIG_ERROR:{e}")
+        return False
+    if str(to_user_id) not in owners:
+        _audit_send(direction, to_user_id, None, "refused",
+                    error="recipient_not_allowed")
+        _log_event("outbound_send", status="denied",
+                   code="recipient_not_allowed")
+        print("SEND_REFUSED:recipient_not_in_allowlist")
+        return False
+    return True
+
+
 @_keyed_send_locked
 def cmd_proactive(to_user_id, text, key=None):
-    """主动推送：先用缓存的 context_token，失败则去掉 token 重试一次。
-    Trust boundary (review 2026-12-15, round 4, L-02): this command
-    does NOT check whether to_user_id is an owner. No recipient
-    authorization exists here by design — the local CLI caller IS
-    the trusted party (whoever can run this already holds the shell
-    and session.json). Do not expose these send commands to a
-    non-local caller and then assume an owner check protects them;
-    if that ever changes, add the check here first."""
+    """Send verbatim proactive text via cached context_token (owner allowlist enforced)."""
+    if not _check_outbound_allowlist(to_user_id, "proactive"):
+        return 1
     s = load_session()
     token = s.get("bot_token")
     if not token:
@@ -4640,8 +3592,8 @@ def cmd_proactive(to_user_id, text, key=None):
         text = sys.stdin.read()
     _text_err = _validate_send_text(text)
     if _text_err:
-        # 拒绝在任何 API 调用之前：不落账本意图、不发消息，只记审计。
         _audit_send("proactive", to_user_id, None, "refused", error=_text_err)
+        _log_event("outbound_send", status="error", msg_type="text", code=_text_err)
         print(f"{_text_err}: refusing to send empty or flag-like text")
         return 1
     if key:
@@ -4675,7 +3627,7 @@ def cmd_proactive(to_user_id, text, key=None):
             print("SEND_ALREADY_SENT")
             return 0
     else:
-        client_id = f"muse-wechat-{secrets.token_hex(16)}"
+        client_id = _make_client_id()
     contacts = load_contacts()
     ctx = (contacts.get(to_user_id) or {}).get("context_token")
     if not ctx:
@@ -4744,28 +3696,22 @@ def cmd_proactive(to_user_id, text, key=None):
             print(f"LEDGER_WRITE_FAILED:{e}")
             return 1
     if isinstance(data, dict) and data.get("message_id"):
-        # Confirmed success: the push is quotable from now on, even
-        # before the next poll echoes it back.
-        _quote_cache_upsert({str(data["message_id"]): {
-            "text": text, "kind": "text", "from": "bot",
-            "at": int(time.time())}})
+        if CONFIG.get("quote_cache_enabled", False):
+            _quote_cache_upsert({str(data["message_id"]): {
+                "text": text, "kind": "text", "from": "bot",
+                "at": int(time.time())}})
         _record_delivery_pending(str(data["message_id"]), to_user_id,
                                  client_id, "text")
+    _log_event("outbound_send", status="ok", msg_type="text")
     print("PROACTIVE_OK")
     return 0
 
 
 @_keyed_send_locked
 def cmd_send(to_user_id, context_token, text, key=None):
-    """发送回复。网络层失败时用相同 client_id 最多重试一次；应用层明确失败不重试。
-    key 不为空时：账本已有该 key 的成功记录直接返回已发送，不再调用 API；
-    否则先落意图（含固定 client_id）再发送，成功后标记已发送——重试复用
-    同一 client_id，服务端去重兜底，崩溃窗口也不重复投递。
-    Trust boundary (review 2026-12-15, round 4, L-02): like
-    cmd_proactive, this command does NOT check whether to_user_id is
-    an owner. The local CLI caller IS the trusted party (shell +
-    session.json); there is no recipient authorization here. Do not
-    expose this to a non-local caller and assume otherwise."""
+    """Send verbatim text reply with idempotency key and owner allowlist enforcement."""
+    if not _check_outbound_allowlist(to_user_id, "send"):
+        return 1
     s = load_session()
     token = s.get("bot_token")
     if not token:
@@ -4775,8 +3721,8 @@ def cmd_send(to_user_id, context_token, text, key=None):
         text = sys.stdin.read()
     _text_err = _validate_send_text(text)
     if _text_err:
-        # 拒绝在任何 API 调用之前：不落账本意图、不发消息，只记审计。
         _audit_send("send", to_user_id, None, "refused", error=_text_err)
+        _log_event("outbound_send", status="error", msg_type="text", code=_text_err)
         print(f"{_text_err}: refusing to send empty or flag-like text")
         return 1
     if key:
@@ -4810,7 +3756,7 @@ def cmd_send(to_user_id, context_token, text, key=None):
             print("SEND_ALREADY_SENT")
             return 0
     else:
-        client_id = f"muse-wechat-{secrets.token_hex(16)}"
+        client_id = _make_client_id()
     body = {
         "msg": {
             "from_user_id": "",
@@ -4863,13 +3809,13 @@ def cmd_send(to_user_id, context_token, text, key=None):
             print(f"LEDGER_WRITE_FAILED:{e}")
             return 1
     if isinstance(data, dict) and data.get("message_id"):
-        # Confirmed success: the reply is quotable from now on, even
-        # before the next poll echoes it back.
-        _quote_cache_upsert({str(data["message_id"]): {
-            "text": text, "kind": "text", "from": "bot",
-            "at": int(time.time())}})
+        if CONFIG.get("quote_cache_enabled", False):
+            _quote_cache_upsert({str(data["message_id"]): {
+                "text": text, "kind": "text", "from": "bot",
+                "at": int(time.time())}})
         _record_delivery_pending(str(data["message_id"]), to_user_id,
                                  client_id, "text")
+    _log_event("outbound_send", status="ok", msg_type="text")
     print("SEND_OK")
     return 0
 
@@ -4996,19 +3942,6 @@ def cmd_warm_typing():
 # call); the hook sees the pending file and wakes. It never touches the
 # hook's ilink-heartbeat either; it writes its own heartbeat (mtime)
 # and a status JSON the hook reads to decide whether to skip polling.
-_daemon_stop_requested = False
-
-
-def _daemon_request_stop(signum, frame):
-    """SIGTERM/SIGINT handler: set the stop flag; the loop finishes the
-    current round (a half-landed batch is still landed + committed) and
-    exits. systemd sends SIGTERM first, so a stop never loses a batch
-    that was already fetched — at worst it is re-fetched next start,
-    and the send ledger (keyed by message_id) dedupes the reply."""
-    global _daemon_stop_requested
-    _daemon_stop_requested = True
-
-
 def _daemon_state_dir(state_dir=None):
     """Hook state dir (same canonical expression as _hook_state_dir),
     with an explicit override for the daemon command / tests."""
@@ -5133,528 +4066,6 @@ def _daemon_acquire_driver_lock(state_dir, timeout=120):
 # swallowed entirely, so a wedged daemon could not tell the hook it
 # was wedged. The counts below are process-local (reset on restart)
 # and are logged, never raised.
-_DAEMON_HEARTBEAT_FAILURES = 0
-_DAEMON_STATUS_FAILURES = 0
-
-
-def _daemon_touch_heartbeat(state_dir):
-    """Refresh the daemon heartbeat (mtime is the signal; the hook
-    treats < DAEMON_HEARTBEAT_STALE_SECS as alive). Never raises.
-    A write failure is logged and counted (fix4 H-09/M-17): silence
-    here used to make a wedged daemon look alive forever."""
-    global _DAEMON_HEARTBEAT_FAILURES
-    try:
-        path = os.path.join(state_dir, DAEMON_HEARTBEAT_NAME)
-        with open(path, "a"):
-            pass
-        os.utime(path, None)
-    except OSError as e:
-        _DAEMON_HEARTBEAT_FAILURES += 1
-        _daemon_log(state_dir,
-                    f"HEARTBEAT_WRITE_FAILED:{_DAEMON_HEARTBEAT_FAILURES}:{e}"[:200])
-
-
-def _daemon_write_status(state_dir, poll, msgs=0, error=""):
-    """Atomic status JSON for the hook's alert sync: {"ts", "poll",
-    "msgs", "error"}. poll is one of ok / waiting / starting /
-    stopped / no_token / token_stale / token_expired / poll_error /
-    commit_error / owner_config_error / seen_corrupt / pending_corrupt.
-    Never raises; a missing/corrupt status file means
-    "daemon starting" to the hook, never a poll failure. A write
-    failure is logged and counted (fix4 M-17)."""
-    global _DAEMON_STATUS_FAILURES
-    try:
-        _atomic_write(os.path.join(state_dir, DAEMON_STATUS_NAME),
-                      lambda f: json.dump(
-                          {"ts": int(time.time()), "poll": poll,
-                           "msgs": int(msgs), "error": str(error)[:200]}, f))
-    except Exception as e:
-        _DAEMON_STATUS_FAILURES += 1
-        _daemon_log(state_dir,
-                    f"STATUS_WRITE_FAILED:{_DAEMON_STATUS_FAILURES}:{e}"[:200])
-
-
-def _daemon_log(state_dir, line):
-    """One timestamped line into ilink-daemon.log (trimmed to
-    DAEMON_LOG_MAX_LINES). Never raises. The log file is created
-    0600 (fix4 L-03: the old open(path, "a") left it 0644); the
-    trim write-back goes through _atomic_write instead of a bare
-    tmp+replace, so concurrent writers cannot tear it (fix4 M-28)."""
-    try:
-        path = os.path.join(state_dir, DAEMON_LOG_NAME)
-        fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_APPEND, 0o600)
-        try:
-            with os.fdopen(fd, "a") as f:
-                f.write(f"[{time.strftime('%Y-%m-%d %H:%M:%S')}] {line}\n")
-        except OSError:
-            try:
-                os.close(fd)
-            except OSError:
-                pass
-            raise
-        try:
-            os.chmod(path, 0o600)
-        except OSError:
-            pass
-        with open(path) as f:
-            lines = f.readlines()
-        if len(lines) > DAEMON_LOG_MAX_LINES:
-            _atomic_write(path,
-                          lambda f: f.writelines(lines[-DAEMON_LOG_MAX_LINES:]))
-    except OSError:
-        pass
-
-
-def _daemon_queue_count(state_dir):
-    """Pending queue size, hook semantics: missing/empty -> 0; a valid
-    queue (object + .msgs array) -> its length; a corrupt file is
-    quarantined (.corrupt-<epoch>-<pid>) and logged as PENDING_CORRUPT
-    — never treated as an empty queue (that would overwrite it and
-    lose messages). Returns 0 after quarantining."""
-    path = os.path.join(state_dir, "ilink-pending.json")
-    try:
-        if not os.path.exists(path) or os.path.getsize(path) == 0:
-            return 0
-        with open(path) as f:
-            data = json.load(f)
-        if not isinstance(data, dict) or not isinstance(data.get("msgs"), list):
-            raise ValueError("not an object with a .msgs array")
-        return len(data["msgs"])
-    except FileNotFoundError:
-        return 0
-    except Exception:
-        iso = f"{path}.corrupt-{int(time.time())}-{os.getpid()}"
-        try:
-            os.replace(path, iso)
-        except OSError:
-            pass
-        _daemon_log(state_dir,
-                    f"PENDING_CORRUPT: {path} unparseable, quarantined as {iso}")
-        # Fix4 M-22: a quarantined batch is a silently lost batch
-        # unless someone is told — its cursor was already committed
-        # when it landed, so it will never be re-fetched. Write a
-        # dedicated status (the hook's alert sync wakes on it, once
-        # an hour) instead of letting the next round overwrite the
-        # status with "ok"/"waiting".
-        _daemon_write_status(
-            state_dir, "pending_corrupt",
-            error=f"pending queue quarantined as {iso}")
-        return 0
-
-
-def _daemon_commit_pending_age(state_dir):
-    """Age in seconds of the staged commit payload, or None when there
-    is no staging file (or its mtime is unreadable)."""
-    try:
-        return int(time.time()) - int(os.stat(
-            os.path.join(state_dir, DAEMON_COMMIT_PENDING_NAME)).st_mtime)
-    except OSError:
-        return None
-
-
-def _daemon_write_commit_error(state_dir):
-    """Write the commit_error status for a stuck staged commit: the
-    cursor has not advanced, so no new messages are being received.
-    The precise failure is in the daemon log (COMMIT_FAILED /
-    COMMIT_RETRY_FAILED); the status error carries the staging age
-    so the hook and health can tell a fresh retry from a stuck one."""
-    age = _daemon_commit_pending_age(state_dir)
-    if age is None:
-        err = ("commit failed; payload kept in "
-               "ilink-commit-pending.json")
-    else:
-        err = (f"commit failed; payload staged {_fmt_age(age)} ago in "
-               "ilink-commit-pending.json")
-    _daemon_write_status(state_dir, "commit_error", error=err)
-
-
-def _daemon_commit(state_dir, commit_block):
-    """Submit one commit block with the hook's crash safety: the
-    payload is atomically staged to ilink-commit-pending.json first,
-    then committed in-process, then the staging file is deleted. A
-    crash at any step leaves the staging file for the next round's
-    flush (daemon) or the hook's takeover flush. Returns True only on
-    a confirmed commit."""
-    if not commit_block:
-        return True
-    staging = os.path.join(state_dir, DAEMON_COMMIT_PENDING_NAME)
-    try:
-        _atomic_write(staging, lambda f: json.dump(commit_block, f))
-    except OSError as e:
-        _daemon_log(state_dir, f"COMMIT_FAILED: cannot stage commit payload: {e}")
-        return False
-    ok, message = _commit_payload(commit_block)
-    if ok:
-        try:
-            os.remove(staging)
-        except OSError as e:
-            # Fix4 L-25: the commit landed but the staging file could
-            # not be removed — reporting success would hide the stuck
-            # staging file. Return False so the status stays
-            # commit_error and the next round retries (idempotent).
-            _daemon_log(state_dir,
-                        f"COMMIT_FAILED: cannot remove staging {staging}: {e}")
-            return False
-        return True
-    _daemon_log(state_dir,
-                f"COMMIT_FAILED: {message}; payload kept in {staging}, retried next round")
-    return False
-
-
-def _daemon_flush_commit_pending(state_dir):
-    """Retry the staged commit from a previous round before polling
-    (same file the hook flushes on takeover — one shared ledger, so a
-    daemon death mid-commit is recovered by the hook and vice versa).
-    A corrupt staging file is quarantined and dropped: the cursor
-    never advanced, so the next poll re-fetches the batch. Returns
-    False only when a live payload still cannot commit (skip polling
-    this round, or a new batch would overlap the uncommitted one)."""
-    staging = os.path.join(state_dir, DAEMON_COMMIT_PENDING_NAME)
-    if not os.path.exists(staging):
-        return True
-    try:
-        with open(staging) as f:
-            payload = json.load(f)
-        if not isinstance(payload, dict):
-            raise ValueError("not an object")
-    except Exception:
-        iso = f"{staging}.corrupt-{int(time.time())}"
-        try:
-            os.replace(staging, iso)
-        except OSError:
-            pass
-        _daemon_log(state_dir,
-                    f"COMMIT_PENDING_CORRUPT: {staging} unparseable, quarantined as {iso}; its batch will be re-fetched")
-        return True
-    ok, message = _commit_payload(payload)
-    if ok:
-        try:
-            os.remove(staging)
-        except OSError:
-            pass
-        _daemon_log(state_dir, "retried pending commit OK")
-        return True
-    _daemon_log(state_dir,
-                f"COMMIT_RETRY_FAILED: {staging} still uncommitted ({message}), poll skipped this round")
-    return False
-
-
-def _daemon_load_owner_id():
-    """Primary owner id (owner.json's owner_id); "" when unbound."""
-    try:
-        with open(_owner_path()) as f:
-            return json.load(f).get("owner_id") or ""
-    except Exception:
-        return ""
-
-
-def _daemon_land_batch(state_dir, payload):
-    """Land one poll batch to ilink-pending.json (atomic replace) and
-    light typing for the owner sender — the same two steps the hook
-    does on arrival. The cursor is committed by the caller afterwards
-    (_daemon_commit); a crash between landing and committing re-fetches
-    the batch next round, and the send ledger (keyed by message_id)
-    dedupes the reply, exactly like the hook's crash window.
-
-    Fix4 H-08: before landing, re-check pending — the hook may have
-    recycled a stale processing batch into pending while this round
-    was polling (up to 40s). Landing unconditionally would overwrite
-    the recycled batch; skipping the landing (and the commit) lets
-    the next round re-fetch this batch instead, so nothing is lost.
-    Returns False when the landing was skipped, True when landed."""
-    msgs = payload["msgs"]
-    pending = os.path.join(state_dir, "ilink-pending.json")
-    if _daemon_queue_count(state_dir) > 0:
-        _daemon_log(state_dir,
-                    "LAND_SKIPPED: pending non-empty at land time, "
-                    "batch not landed and cursor not committed")
-        return False
-    _daemon_touch_heartbeat(state_dir)  # fix4 L-10: touch before the
-    # typing round trip below (getconfig + sendtyping can take 60s+),
-    # so a slow typing cannot push the heartbeat past the hook's
-    # 60s stale threshold and trip a spurious daemon_stale alert.
-    _atomic_write(pending, lambda f: json.dump({"msgs": msgs}, f, ensure_ascii=False))
-    _daemon_log(state_dir, f"received {len(msgs)} message(s)")
-    owner = _daemon_load_owner_id()
-    sender = (msgs[0] or {}).get("from_user_id") if msgs else ""
-    if owner and sender and str(sender) == str(owner):
-        _do_typing(str(sender), "start")  # best-effort; ignore the result
-    return True
-
-
-def _daemon_fetch_media(state_dir):
-    """Fetch media for the landed batch, in-process, with the heartbeat
-    refreshed during downloads (between attempts and every ~10s of a
-    long read) so a slow download does not look like a wedged daemon
-    to the hook (its stale threshold is 60s; a single blocked read can
-    still hold up to the 60s socket timeout, so one very slow item may
-    still trip one hourly-capped daemon_stale alert — informational
-    only, the hook never takes over polling for it).
-    Best-effort: a fetch failure never fails the round; the entries
-    keep their explicit pending/retry_wait/failed status for the worker.
-    Fix4 M-18: both batch files are processed, not just the one
-    _resolve_fetch_batch returns first — a retry_wait entry in a
-    claimed (processing) batch used to wait forever for a new message
-    to arrive, because the pending-wait branch only ever fetched the
-    pending file. Fix4 L-09: the stop flag is checked between files
-    and attempts, and inside _fetch_media_file before each item."""
-    for name in ("ilink-pending.json", "ilink-processing.json"):
-        if _daemon_stop_requested:
-            return
-        path = os.path.join(state_dir, name)
-        try:
-            if os.path.getsize(path) == 0:
-                continue
-        except OSError:
-            continue
-        for _attempt in range(2):
-            if _daemon_stop_requested:
-                return
-            try:
-                result = _fetch_media_file(
-                    path,
-                    heartbeat=lambda: _daemon_touch_heartbeat(state_dir),
-                    should_stop=lambda: _daemon_stop_requested)
-            except Exception as e:
-                _daemon_log(state_dir, f"FETCH_MEDIA_ERROR:{e}"[:200])
-                break
-            if result != "moved":
-                break
-            # Claimed mid-run: re-resolve (pending -> processing) and retry.
-            path = _resolve_fetch_batch(state_dir)
-            if path is None:
-                return
-
-
-def _daemon_sleep(seconds):
-    """Interruptible sleep: returns True when the full interval
-    elapsed, False when a stop was requested mid-sleep."""
-    deadline = time.time() + seconds
-    while time.time() < deadline:
-        if _daemon_stop_requested:
-            return False
-        time.sleep(min(0.2, max(0.0, deadline - time.time())))
-    return not _daemon_stop_requested
-
-
-def cmd_daemon(state_dir=None, once=False, lock_timeout=120):
-    """Hybrid poll daemon: resident long-poll loop.
-
-    Startup gate is the driver lock ONLY (no hook-heartbeat check):
-    in hybrid mode the hook runs every few seconds, so its heartbeat
-    is always fresh — the old example-daemon gate ("refuse when the
-    hook is alive") would refuse forever. First driver wins via the
-    lock; the hook yields polling to a live daemon and takes over
-    only when the lock is free (daemon dead). A second daemon exits 2.
-    The lock wait is bounded (lock_timeout, default 120s): the hook
-    holds the lock for its whole ~19s round with only 1-2ms gaps, so
-    the daemon waits on a blocking flock and is granted it by the
-    kernel the instant a round ends, instead of polling for the gap.
-
-    Each round: touch the heartbeat + write the status file, wait out
-    an unclaimed pending batch (never poll over it — hook semantics),
-    flush any staged commit, then one in-process _poll_round. Batches
-    are landed to pending, typing is lit, and the cursor is committed
-    (two-phase, same order as the hook). The daemon never wakes the
-    worker — it cannot (wake is a hook-runtime call); the hook sees
-    the pending file and wakes. Token expiry / poll failures are
-    reported in the status file for the hook's alert sync; the daemon
-    itself only logs and backs off. SIGTERM/SIGINT stop gracefully
-    after the current round. --once runs a single round (smoke tests).
-    Exit 0 on a clean stop, 2 when another driver holds the lock,
-    1 on a fatal startup error."""
-    global _daemon_stop_requested
-    state_dir = _daemon_state_dir(state_dir)
-    try:
-        os.makedirs(state_dir, exist_ok=True)
-    except OSError as e:
-        print(f"DAEMON_ERROR:cannot create state dir {state_dir}: {e}")
-        return 1
-    lock = None
-    _daemon_stop_requested = False  # reset before the retry sleeps below
-    for _lock_try in range(DAEMON_LOCK_RETRIES):
-        try:
-            lock = _daemon_acquire_driver_lock(state_dir, timeout=lock_timeout)
-        except OSError as e:
-            print(f"DAEMON_LOCK_ERROR:cannot acquire driver lock: {e}")
-            return 1
-        if lock is not None:
-            break
-        # Fix4 M-16: a held lock is not an instant exit — a hook round
-        # holds it ~19s and a long fetch-media round far longer than
-        # one 120s wait, so back off and retry a bounded number of
-        # times before giving up (systemd Restart=always is the last
-        # resort, not the first). Stop-flag aware.
-        if _lock_try + 1 < DAEMON_LOCK_RETRIES:
-            delay = DAEMON_LOCK_RETRY_DELAYS[
-                min(_lock_try, len(DAEMON_LOCK_RETRY_DELAYS) - 1)]
-            print(f"DAEMON_LOCK_HELD:another driver holds "
-                  f"{os.path.join(state_dir, 'ilink-driver.lock')}; "
-                  f"retrying in {delay}s "
-                  f"(attempt {_lock_try + 2}/{DAEMON_LOCK_RETRIES})",
-                  flush=True)
-            if not _daemon_sleep(delay):
-                return 0
-    if lock is None:
-        print(f"DAEMON_LOCK_HELD:another driver already holds "
-              f"{os.path.join(state_dir, 'ilink-driver.lock')}; refusing to start.")
-        return 2
-    _daemon_stop_requested = False
-    old_term = old_int = None
-    try:
-        old_term = signal.signal(signal.SIGTERM, _daemon_request_stop)
-        old_int = signal.signal(signal.SIGINT, _daemon_request_stop)
-    except (ValueError, OSError, AttributeError):
-        pass  # not the main thread (unit tests): no signal handling
-    _daemon_log(state_dir, "DAEMON_START")
-    _daemon_touch_heartbeat(state_dir)
-    _daemon_write_status(state_dir, "starting")
-    print("DAEMON_START: hybrid poll daemon running", flush=True)
-    backoff = 1
-    try:
-        while True:
-            if _daemon_stop_requested:
-                break
-            _daemon_touch_heartbeat(state_dir)
-            pending_n = _daemon_queue_count(state_dir)
-            if pending_n > 0:
-                # A failed commit from the previous round leaves its
-                # payload staged while the batch sits unclaimed; the
-                # flush only runs once the worker claims it, so the
-                # stuck commit must stay visible as commit_error
-                # instead of being overwritten by "waiting" every
-                # round (review 2026-12-10, round 2).
-                if _daemon_commit_pending_age(state_dir) is not None:
-                    _daemon_write_commit_error(state_dir)
-                else:
-                    _daemon_write_status(state_dir, "waiting", msgs=pending_n)
-                # A batch landed by an earlier round may still carry
-                # pending media (fetch interrupted by a restart):
-                # finish it now instead of leaving the worker a
-                # half-downloaded batch. No-op when nothing is pending.
-                _daemon_fetch_media(state_dir)
-                if once:
-                    break
-                _daemon_sleep(DAEMON_PENDING_WAIT_SECS)
-                continue
-            if not _daemon_flush_commit_pending(state_dir):
-                _daemon_write_commit_error(state_dir)
-                if once:
-                    break
-                _daemon_sleep(DAEMON_PENDING_WAIT_SECS)
-                continue
-            # Fix4 H-04: round-level guard — an unexpected exception
-            # inside _poll_round (disk failure, corrupt helper file)
-            # must log, write poll_error, back off and continue the
-            # loop, never kill the daemon process.
-            try:
-                status, payload = _poll_round()
-            except Exception as e:
-                err = f"{type(e).__name__}: {e}"
-                _daemon_write_status(state_dir, "poll_error", error=err)
-                _daemon_log(state_dir, f"POLL_ERROR:{err}"[:200])
-                if once:
-                    break
-                _daemon_sleep(backoff)
-                backoff = min(backoff * 2, DAEMON_POLL_ERROR_BACKOFF_MAX_SECS)
-                continue
-            if status == "ok":
-                backoff = 1
-                msgs = payload["msgs"]
-                landed = True
-                if msgs:
-                    # Fix4 H-08: a skipped landing means the batch was
-                    # NOT queued and the cursor must NOT advance — the
-                    # next round re-fetches it. Never commit over a
-                    # batch that was never landed.
-                    landed = _daemon_land_batch(state_dir, payload)
-                if not landed:
-                    _daemon_write_status(
-                        state_dir, "waiting",
-                        msgs=_daemon_queue_count(state_dir))
-                    if once:
-                        break
-                    _daemon_sleep(DAEMON_PENDING_WAIT_SECS)
-                    continue
-                committed = _daemon_commit(state_dir, payload["commit"])
-                if msgs:
-                    # Media downloads run after landing + commit, never
-                    # inside the poll round (review 2026-12-10, P1).
-                    _daemon_fetch_media(state_dir)
-                if committed:
-                    _daemon_write_status(state_dir, "ok", msgs=len(msgs))
-                else:
-                    # The commit return used to be ignored here: the
-                    # status said "ok" while the cursor had not moved
-                    # and no new messages were being received.
-                    _daemon_write_commit_error(state_dir)
-            elif status == "token_stale":
-                _daemon_write_status(state_dir, "token_stale")
-                _daemon_log(state_dir, "TOKEN_STALE: backoff in progress")
-                if once:
-                    break
-                _daemon_sleep(DAEMON_TOKEN_STALE_SLEEP_SECS)
-            elif status in ("token_expired", "no_token"):
-                _daemon_write_status(state_dir, status)
-                _daemon_log(state_dir, f"{status.upper()}: waiting for re-scan")
-                if once:
-                    break
-                _daemon_sleep(DAEMON_TOKEN_EXPIRED_SLEEP_SECS)
-            elif status == "seen_corrupt":
-                # Fix4 H-01: corrupt dedupe file — same backoff as a
-                # poll error, distinct status so the hook can say
-                # "dedupe broken" instead of "connection failed".
-                # Nothing is committed this round, so no message is
-                # lost; the batch is re-fetched once the file is fixed.
-                err = (payload or {}).get("error", "")
-                _daemon_write_status(state_dir, "seen_corrupt", error=err)
-                _daemon_log(state_dir, f"SEEN_CORRUPT:{err}"[:200])
-                if once:
-                    break
-                _daemon_sleep(backoff)
-                backoff = min(backoff * 2, DAEMON_POLL_ERROR_BACKOFF_MAX_SECS)
-            elif status == "owner_config_error":
-                # Damaged allowlist: same backoff as a poll error, but
-                # the status stays distinct so the hook can say "config
-                # broken" instead of "connection failed". Nothing is
-                # committed this round, so no message is lost.
-                err = (payload or {}).get("error", "")
-                _daemon_write_status(state_dir, "owner_config_error", error=err)
-                _daemon_log(state_dir, f"OWNER_CONFIG_ERROR:{err}"[:200])
-                if once:
-                    break
-                _daemon_sleep(backoff)
-                backoff = min(backoff * 2, DAEMON_POLL_ERROR_BACKOFF_MAX_SECS)
-            else:  # poll_error
-                err = (payload or {}).get("error", "")
-                _daemon_write_status(state_dir, "poll_error", error=err)
-                _daemon_log(state_dir, f"POLL_ERROR:{err}"[:200])
-                if once:
-                    break
-                _daemon_sleep(backoff)
-                backoff = min(backoff * 2, DAEMON_POLL_ERROR_BACKOFF_MAX_SECS)
-            if once:
-                break
-    finally:
-        _daemon_log(state_dir, "DAEMON_STOP")
-        _daemon_write_status(state_dir, "stopped")
-        try:
-            lock.close()  # releases the flock
-        except Exception:
-            pass
-        if old_term is not None:
-            try:
-                signal.signal(signal.SIGTERM, old_term)
-            except (ValueError, OSError):
-                pass
-        if old_int is not None:
-            try:
-                signal.signal(signal.SIGINT, old_int)
-            except (ValueError, OSError):
-                pass
-    print("DAEMON_STOP", flush=True)
-    return 0
-
 
 def _aes_ecb_encrypt(data: bytes, key: bytes) -> bytes:
     from cryptography.hazmat.primitives.ciphers import Cipher, algorithms, modes
@@ -5668,7 +4079,7 @@ def _aes_ecb_encrypt(data: bytes, key: bytes) -> bytes:
 def _send_item_raw(to_user_id, context_token, item, token, client_id=None):
     """sendmessage 的通用封装：item 是任意 MessageItem（文本/图片/文件）。"""
     if client_id is None:
-        client_id = f"muse-wechat-{secrets.token_hex(16)}"
+        client_id = _make_client_id()
     body = {
         "msg": {
             "from_user_id": "",
@@ -5825,7 +4236,15 @@ def _media_item(path, up, media_type, playtime_ms=0):
 
 @_keyed_send_locked
 def cmd_send_media(to_user_id, context_token, path, media_type, playtime_ms=0, key=None):
-    """发送图片/视频/文件（回复模式，需 context_token）。"""
+    """Send image/video/file reply (disabled by default in text-only mode)."""
+    if CONFIG.get("text_only", True):
+        _log_event("outbound_media", status="denied",
+                   msg_type=ITEM_TYPE_NAMES.get(media_type, "unknown"),
+                   code="text_only")
+        print("TEXT_ONLY_MODE: outbound media disabled in config")
+        return 1
+    if not _check_outbound_allowlist(to_user_id, "media"):
+        return 1
     s = load_session()
     token = s.get("bot_token")
     if not token:
@@ -5892,7 +4311,7 @@ def cmd_send_media(to_user_id, context_token, path, media_type, playtime_ms=0, k
               f"a file instead")
         return 1
     if not key:
-        client_id = f"muse-wechat-{secrets.token_hex(16)}"
+        client_id = _make_client_id()
     # Upload and send are separate try blocks (round 4, M-11): a
     # network failure on the SEND step retries once with the same
     # client_id and the already-uploaded item — the upload is not
@@ -5941,21 +4360,31 @@ def cmd_send_media(to_user_id, context_token, path, media_type, playtime_ms=0, k
             print(f"LEDGER_WRITE_FAILED:{e}")
             return 1
     if isinstance(data_resp, dict) and data_resp.get("message_id"):
-        # Confirmed success: the media message is quotable from now on.
-        _quote_cache_upsert({str(data_resp["message_id"]): {
-            "text": os.path.basename(path),
-            "kind": ITEM_TYPE_NAMES.get(media_type, "file"),
-            "from": "bot", "at": int(time.time()),
-            "media_path": path}})
+        if CONFIG.get("quote_cache_enabled", False):
+            _quote_cache_upsert({str(data_resp["message_id"]): {
+                "text": os.path.basename(path),
+                "kind": ITEM_TYPE_NAMES.get(media_type, "file"),
+                "from": "bot", "at": int(time.time()),
+                "media_path": path}})
         _record_delivery_pending(str(data_resp["message_id"]), to_user_id,
                                  client_id, "media")
+    _log_event("outbound_media", status="ok",
+               msg_type=ITEM_TYPE_NAMES.get(media_type, "file"))
     print("SEND_OK")
     return 0
 
 
 @_keyed_send_locked
 def cmd_proactive_media(to_user_id, path, media_type, playtime_ms=0, key=None):
-    """主动推送图片/视频/文件：用缓存的 context_token，失败则去掉 token 重试一次。"""
+    """Proactive image/video/file send (disabled by default in text-only mode)."""
+    if CONFIG.get("text_only", True):
+        _log_event("outbound_media", status="denied",
+                   msg_type=ITEM_TYPE_NAMES.get(media_type, "unknown"),
+                   code="text_only")
+        print("TEXT_ONLY_MODE: outbound media disabled in config")
+        return 1
+    if not _check_outbound_allowlist(to_user_id, "media"):
+        return 1
     s = load_session()
     token = s.get("bot_token")
     if not token:
@@ -5995,7 +4424,7 @@ def cmd_proactive_media(to_user_id, path, media_type, playtime_ms=0, key=None):
         print("NO_CONTEXT_TOKEN")
         return 1
     if not key:
-        client_id = f"muse-wechat-{secrets.token_hex(16)}"
+        client_id = _make_client_id()
     try:
         size_before = os.path.getsize(path)
         if size_before > MEDIA_MAX_BYTES:
@@ -6096,14 +4525,16 @@ def cmd_proactive_media(to_user_id, path, media_type, playtime_ms=0, key=None):
             print(f"LEDGER_WRITE_FAILED:{e}")
             return 1
     if isinstance(data_resp, dict) and data_resp.get("message_id"):
-        # Confirmed success: the media message is quotable from now on.
-        _quote_cache_upsert({str(data_resp["message_id"]): {
-            "text": os.path.basename(path),
-            "kind": ITEM_TYPE_NAMES.get(media_type, "file"),
-            "from": "bot", "at": int(time.time()),
-            "media_path": path}})
+        if CONFIG.get("quote_cache_enabled", False):
+            _quote_cache_upsert({str(data_resp["message_id"]): {
+                "text": os.path.basename(path),
+                "kind": ITEM_TYPE_NAMES.get(media_type, "file"),
+                "from": "bot", "at": int(time.time()),
+                "media_path": path}})
         _record_delivery_pending(str(data_resp["message_id"]), to_user_id,
                                  client_id, "media")
+    _log_event("outbound_media", status="ok",
+               msg_type=ITEM_TYPE_NAMES.get(media_type, "file"))
     print("PROACTIVE_OK")
     return 0
 
@@ -6140,82 +4571,28 @@ def _queue_count(path):
     return len(data["msgs"]), False
 
 
-# Shared-context snapshot freshness (design C6): health reports the
-# snapshot's version and age, and warns when it has not been refreshed
-# for over 12 hours — otherwise a silently dead generator is invisible.
-# Missing is only a line, not a warning: a deploy without the snapshot
-# generator is a valid state, and the Worker silently skips a missing
-# snapshot anyway. A present-but-unreadable header is a warning: the
-# file exists, so something is wrong with it.
-SNAPSHOT_STALE_SECONDS = 12 * 3600
-
-
-def _shared_context_snapshot_status(state_dir, now):
-    """(line, warning): one health line for the shared-context snapshot
-    plus a warning string (or None). Never raises."""
-    path = os.path.join(state_dir, "shared-context.md")
-    try:
-        with open(path) as f:
-            # L-16: read the whole file, not just the first 4096
-            # bytes — updated_at past the head used to misreport as
-            # unreadable. The snapshot is a small summary file, so
-            # the cost is negligible.
-            header = f.read()
-    except FileNotFoundError:
-        return ("snapshot: missing (shared-context.md not found)", None)
-    except Exception:
-        return ("snapshot: unreadable (shared-context.md could not be read)",
-                "shared-context snapshot could not be read")
-    version = None
-    updated_at = None
-    for ln in header.splitlines():
-        if ln.startswith("version:"):
-            version = ln.split(":", 1)[1].strip()
-        elif ln.startswith("updated_at:"):
-            updated_at = ln.split(":", 1)[1].strip()
-    if not updated_at:
-        return ("snapshot: unreadable (no updated_at in header)",
-                "shared-context snapshot header has no usable updated_at")
-    try:
-        ts = datetime.fromisoformat(
-            updated_at.replace("Z", "+00:00")).timestamp()
-    except ValueError:
-        return ("snapshot: unreadable (updated_at is not ISO-8601)",
-                "shared-context snapshot updated_at is not parseable: "
-                f"{updated_at[:40]}")
-    age = max(0, now - int(ts))
-    ver = f"v{version}" if version else "unversioned"
-    line = f"snapshot: {ver}, {_fmt_age(age)} old"
-    if age > SNAPSHOT_STALE_SECONDS:
-        return (line,
-                "shared-context snapshot is stale: last updated "
-                f"{_fmt_age(age)} ago (> 12h) — the generator may have stopped")
-    return (line, None)
-
-
 def _poll_log_summary(line):
-    """Summarize one poll.log line for health output (L-30): only
-    the timestamp and the error-type token, never the raw text —
-    poll.log lines can carry message content. A line looks like
-    '[2026-12-15 10:00:00] COMMIT_FAILED: ...'. Anything that does
-    not match that shape is reported without content at all."""
-    m = re.match(r"^\[(.*?)\]\s*([A-Z][A-Z0-9_]*):", line or "")
+    """Summarize one poll.log line for health output: only the timestamp
+    and error-type token, never raw content."""
+    m = re.match(r"^\[(.*?)\]\s*([A-Z][A-Z0-9_]*)(?::|\s|$)", line or "")
     if m:
-        return f"poll: last error {m.group(2)} at {m.group(1)}"
-    return "poll: last error (see poll.log)"
+        return f"poll: last event {m.group(2)} at {m.group(1)}"
+    return "poll: last event (see poll.log)"
 
 
 def cmd_health(offline=False):
-    """Self-check: auth, live token probe, message queue, last poll error.
-    Exit code 0 = healthy, 1 = warnings, 2 = broken.
-    NOTE: verdict OK means the local checks passed — it does NOT prove
-    the token is still valid. The live probe only runs when a cached
-    owner context_token exists; when the probe is skipped for lack of
-    one (online run), health warns (exit 1) instead of calling the
-    token healthy (review 2026-12-15, round 4, H-03). --offline is
-    the operator's explicit request to skip the probe, and stays OK."""
+    """Self-check: auth, live token probe, queue state, config defaults, last poll status.
+    Health output and alerts contain status categories only — never message content.
+    Exit code 0 = OK, 1 = WARNINGS, 2 = BAD."""
     now = int(time.time())
     lines, warnings, problems = [], [], []
+    lines.append(
+        f"relay: {CONFIG.get('app_name', 'msg-relay')} "
+        f"(text_only={'on' if CONFIG.get('text_only', True) else 'off'}, "
+        f"media_download={'on' if CONFIG.get('media_download_enabled', False) else 'off'}, "
+        f"bind_window={CONFIG.get('bind_window_seconds', 600)}s, "
+        f"log_retention={CONFIG.get('log_retention_days', 7)}d)"
+    )
     s = load_session()
     token = s.get("bot_token")
     if not token:
@@ -6232,17 +4609,14 @@ def cmd_health(offline=False):
     except Exception:
         pass
 
-    # Live probe: getconfig for a typing ticket — no side effects, does not
-    # touch the message cursor.
     if token and not offline:
         ctx = (load_contacts().get(owner) or {}).get("context_token") if owner else None
         if not ctx:
             lines.append("probe: skipped (no cached owner context_token)")
             warnings.append(
-                "live token probe skipped: no cached owner "
-                "context_token — health OK does not mean the token is "
-                "still valid (log in / wait for an inbound message, "
-                "then re-run)")
+                "live token probe skipped: no cached owner context_token — "
+                "health OK does not prove the token is still valid"
+            )
         else:
             try:
                 data = api("POST", "ilink/bot/getconfig",
@@ -6254,35 +4628,27 @@ def cmd_health(offline=False):
                 elif data.get("code") == -14:
                     problems.append("token expired (getconfig code -14), re-scan needed")
                 else:
-                    warnings.append(f"probe result unclear: {str(data)[:80]}")
+                    code_val = data.get("code") if isinstance(data, dict) else "unknown"
+                    warnings.append(f"probe result unclear (code={code_val})")
             except Exception as e:
                 warnings.append(f"probe failed (network?): {type(e).__name__}")
     elif token:
         lines.append("probe: skipped (--offline)")
 
-    # Message queue (hook state dir — same canonical variable and default
-    # as the example hook script; ILINK_HOOK_STATE is a legacy alias)
-    state_dir = (os.environ.get("ILINK_HOOK_STATE_DIR")
-                 or os.environ.get("ILINK_HOOK_STATE")
-                 or os.path.expanduser("~/hooks/state"))
+    state_dir = _hook_state_dir()
     pend = os.path.join(state_dir, "ilink-pending.json")
     proc = os.path.join(state_dir, "ilink-processing.json")
 
     pend_n, pend_corrupt = _queue_count(pend)
     if pend_corrupt:
         warnings.append(
-            f"pending queue is corrupt (unparseable JSON): {pend} — "
-            "the hook quarantines it on its next run; inspect it there")
+            "pending queue is corrupt (unparseable JSON) — "
+            "hook quarantines it on the next run"
+        )
     elif pend_n > 0:
         lines.append(f"queue: {pend_n} message(s) pending")
     else:
         lines.append("queue: nothing pending")
-    # M-22 (health side): a quarantined corrupt batch is a LOST batch
-    # — its cursor was already committed and its ids already seen, so
-    # it will never be re-fetched. The hook wakes pending_corrupt for
-    # it, but health must also call it BAD until an operator inspects
-    # (or recovers) the .corrupt-* file. Only pending batches count:
-    # a quarantined commit-staging file is re-fetchable, not lost.
     try:
         _quarantined = sorted(
             n for n in os.listdir(state_dir)
@@ -6291,45 +4657,19 @@ def cmd_health(offline=False):
         _quarantined = []
     for _name in _quarantined:
         problems.append(
-            f"quarantined corrupt batch awaiting inspection: {_name} — "
-            "its messages were already committed and will not be "
-            "re-fetched; recover it by hand or delete it once reviewed")
+            f"quarantined corrupt batch awaiting inspection: {_name}"
+        )
     if os.path.exists(proc):
-        claimed_age = now - int(os.stat(proc).st_ctime)  # ctime = claim time
+        claimed_age = now - int(os.stat(proc).st_ctime)
         if claimed_age > 600:
             warnings.append(
-                f"processing claimed {_fmt_age(claimed_age)} ago, still not done "
-                "(worker may be stuck)")
+                f"processing claimed {_fmt_age(claimed_age)} ago, still not done"
+            )
         else:
             lines.append(f"queue: processing in flight ({_fmt_age(claimed_age)})")
     else:
         lines.append("queue: nothing processing")
 
-    # Daemon heartbeat + status (fix4 M-17): informational lines
-    # only. They never add warnings/problems and never change the
-    # verdict — health's pass/fail logic is untouched; the hook's
-    # daemon_stale alert remains the live liveness signal.
-    dhb = os.path.join(state_dir, DAEMON_HEARTBEAT_NAME)
-    try:
-        dhb_age = now - int(os.stat(dhb).st_mtime)
-        lines.append(f"daemon heartbeat: {_fmt_age(dhb_age)} old")
-    except OSError:
-        lines.append("daemon heartbeat: no heartbeat file")
-    try:
-        with open(os.path.join(state_dir, DAEMON_STATUS_NAME)) as f:
-            _dst = json.load(f)
-        _dst_age = now - int(_dst.get("ts") or now)
-        lines.append(f"daemon status: {_dst.get('poll')} "
-                     f"({_fmt_age(_dst_age)} ago)")
-    except Exception:
-        lines.append("daemon status: no status file")
-
-    # Staged commit payload (daemon/hook crash safety): while it exists
-    # the cursor has not advanced, so no new messages are being
-    # received. Fresh means a retry is in flight; stale past
-    # COMMIT_PENDING_STALE_SECS means the bridge is wedged on the
-    # commit and the daemon status says commit_error — broken, not
-    # just a warning (review 2026-12-10, round 2).
     commit_staging = os.path.join(state_dir, DAEMON_COMMIT_PENDING_NAME)
     if os.path.exists(commit_staging):
         try:
@@ -6338,21 +4678,12 @@ def cmd_health(offline=False):
             commit_age = 0
         if commit_age >= COMMIT_PENDING_STALE_SECS:
             problems.append(
-                f"commit pending staged {_fmt_age(commit_age)} ago, cursor "
-                "not advancing — new messages are not being received "
-                f"({commit_staging})")
+                f"commit pending staged {_fmt_age(commit_age)} ago, cursor not advancing"
+            )
         else:
             warnings.append(
-                f"commit pending staged {_fmt_age(commit_age)} ago, cursor "
-                f"not yet advanced ({commit_staging})")
-
-    # Shared-context snapshot freshness (design C6): same state dir as
-    # the queue above. A stale snapshot means the hourly generator has
-    # stopped refreshing it, which the Worker would silently tolerate.
-    snap_line, snap_warn = _shared_context_snapshot_status(state_dir, now)
-    lines.append(snap_line)
-    if snap_warn:
-        warnings.append(snap_warn)
+                f"commit pending staged {_fmt_age(commit_age)} ago, cursor not yet advanced"
+            )
 
     try:
         lines.append(f"dedupe: {len(load_seen())} message ids recorded")
@@ -6361,41 +4692,25 @@ def cmd_health(offline=False):
 
     try:
         lines.append(f"owners: {len(load_owner_ids())} allowlisted")
-    except OwnerConfigError as e:
-        warnings.append(f"owner config unreadable: {e}")
+    except OwnerConfigError:
+        warnings.append("owner config unreadable (owner_config_error)")
         lines.append("owners: CONFIG ERROR (owner.json unreadable)")
     try:
         with open(os.path.join(BRIDGE, "unknown_senders.json")) as f:
             unknown = json.load(f)
         if unknown:
-            lines.append(f"unknown senders: {len(unknown)} awaiting approval "
-                         "(unknown_senders.json)")
+            lines.append(f"unknown senders: {len(unknown)} rejected (unknown_senders.json)")
     except Exception:
         pass
     try:
         _load_send_ledger()
         _clear_ledger_corrupt()
     except LedgerCorrupt:
-        # Keyed sends fail closed while the ledger is damaged, so this
-        # is a warning, not a snapshot detail: the file is left in
-        # place for inspection, and sends resume only once an operator
-        # has inspected or moved it away. Health also sets the
-        # ledger-corrupt status bit (round 4, M-13) so the hook/keeper
-        # alert chain can see it without parsing health output; the
-        # bit is cleared above as soon as the ledger loads cleanly.
         _note_ledger_corrupt()
         warnings.append(
-            "send ledger is corrupt (unparseable or not an object): "
-            f"{SEND_LEDGER_FILE} — keyed sends abort until it is "
-            "inspected or moved away")
+            "send ledger is corrupt (unparseable or not an object) — keyed sends fail closed"
+        )
     else:
-        # M-08: the ledger and the audit live in the same data dir,
-        # but only the ledger is rebuilt empty on loss. A missing
-        # ledger next to a non-empty audit means the data dir was
-        # recreated (or the ledger deleted) and the whole dedupe
-        # history is gone — retries may now resend. ILINK_DATA_DIR
-        # must live where a VM replacement cannot wipe it (see
-        # AGENTS.md §0); health flags the symptom when it happens.
         try:
             _audit_gone = (not os.path.exists(SEND_LEDGER_FILE)
                            and os.path.exists(SEND_AUDIT_FILE)
@@ -6404,15 +4719,12 @@ def cmd_health(offline=False):
             _audit_gone = False
         if _audit_gone:
             warnings.append(
-                "send ledger is missing but send_audit.jsonl exists — "
-                "dedupe history was lost (data dir recreated?); "
-                "retries may resend until the ledger rebuilds")
+                "send ledger is missing while send_audit.jsonl exists — dedupe history lost"
+            )
 
     poll_log = os.path.join(BRIDGE, "poll.log")
     if os.path.exists(poll_log):
         try:
-            # L4: read only the tail — poll.log is append-only and
-            # unbounded, and health only needs its last line.
             with open(poll_log, "rb") as f:
                 f.seek(0, os.SEEK_END)
                 size = f.tell()
@@ -6421,8 +4733,6 @@ def cmd_health(offline=False):
                         f.read().decode("utf-8", "replace").splitlines()
                         if ln.strip()]
             if tail:
-                # L-30: never print the raw tail line — it can carry
-                # message text. Only the error type + timestamp.
                 lines.append(_poll_log_summary(tail[-1]))
         except Exception:
             pass
@@ -6444,42 +4754,21 @@ def cmd_health(offline=False):
     return 0
 
 
-# 1x1 transparent PNG (base64) for the smoke-test media leg: a real
-# image upload through the encrypted CDN path, nearly invisible to the
-# owner, and self-describing via the text leg sent just before it.
 _SMOKE_PNG_B64 = (
     "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNk"
     "+M9QDwADhgGAWjR9awAAAABJRU5ErkJggg=="
 )
-_SMOKE_TEXT = ("🔥 冒烟测试：这条是 ilink.py smoke-test 发出的测试消息，"
-               "下一条是测试图片，收到请忽略。")
+_SMOKE_TEXT = "msg-relay smoke-test (please ignore)"
 
 
 def cmd_smoke_test(no_send=False, to_user_id=None):
-    """End-to-end chain check, beyond health's local-state snapshot:
-    login probe, local receive readiness, a real proactive text +
-    image to the owner (unless --no-send), and send-ledger
-    readability. Prints one SMOKE line per check and SMOKE_OK /
-    SMOKE_WARN / SMOKE_FAILED; exit 0 only when nothing FAILED and
-    nothing WARNed (SKIP does not fail), exit 2 when a leg could not
-    prove the chain — e.g. no cached owner context_token, so the
-    live probe was skipped and the token's validity is unproven
-    (review 2026-12-15, round 4, M-27: SMOKE_OK must not be read
-    as "the token is valid" when the probe never ran). The send legs
-    deliberately reuse cmd_proactive /
-    cmd_proactive_media — the exact production paths, including the
-    tokenless retry — so a PASS means the real chain works, not a
-    rehearsal of it. No --key: every run must really send, or a
-    repeat run would print SEND_ALREADY_SENT and prove nothing. The
-    test image lives in a temp dir (not MEDIA_DIR) so it never enters
-    media retention; the quote-cache entry it leaves behind points at
-    a deleted path, same as any pruned media."""
-    results = []  # (name, status, detail)
+    """End-to-end check: login probe, local receive readiness, proactive text
+    to owner (unless --no-send), and send-ledger readability."""
+    results = []
 
     def _check(name, status, detail=""):
         results.append((name, status, detail))
 
-    # -- target: explicit --to wins, else the primary owner.
     target = to_user_id
     if not target:
         try:
@@ -6495,13 +4784,6 @@ def cmd_smoke_test(no_send=False, to_user_id=None):
                 return 1
             target = sorted(owners)[0] if owners else None
 
-    # -- login: session token + the same live getconfig probe health
-    # uses (no side effects, does not touch the message cursor).
-    # Deliberately NOT getupdates: that is a ~35s long-poll hold, and
-    # a fetch that is never committed would just be redelivered.
-    # A diagnostic reports only: on -14 it must NOT call
-    # _report_token_status, which would flip the token-stale state
-    # machine as a side effect.
     s = load_session()
     token = s.get("bot_token")
     if not token:
@@ -6509,13 +4791,8 @@ def cmd_smoke_test(no_send=False, to_user_id=None):
     else:
         ctx = (load_contacts().get(target) or {}).get("context_token") if target else None
         if not ctx:
-            # M-27: a skipped probe used to be a quiet SKIP, so a dead
-            # token still reported SMOKE_OK. It is now a WARN with a
-            # distinct exit code (2): the chain is unproven, not
-            # proven healthy.
             _check("login", "WARN",
-                   "no cached owner context_token for probe — token "
-                   "validity unproven")
+                   "no cached owner context_token for probe — token validity unproven")
         else:
             try:
                 data = api("POST", "ilink/bot/getconfig",
@@ -6530,14 +4807,9 @@ def cmd_smoke_test(no_send=False, to_user_id=None):
                 elif data.get("code") == -14:
                     _check("login", "FAIL", "token expired (getconfig code -14)")
                 else:
-                    _check("login", "FAIL", f"probe unclear: {str(data)[:80]}")
+                    code_val = data.get("code") if isinstance(data, dict) else "unknown"
+                    _check("login", "FAIL", f"probe unclear (code={code_val})")
 
-    # -- receive: local readiness of the inbound path (dirs writable,
-    # session parses, an owner is configured, a token exists). The
-    # live poll loop is exercised by the hook every few seconds;
-    # poll.log carries its errors. M-27: the old leg only checked
-    # dirs + session shape, so a bridge with no owner or no token
-    # still passed receive.
     recv_problems = []
     if not target:
         recv_problems.append("no owner configured (bind first)")
@@ -6545,8 +4817,9 @@ def cmd_smoke_test(no_send=False, to_user_id=None):
         recv_problems.append("no bot_token in session")
     if not (os.path.isdir(BRIDGE) and os.access(BRIDGE, os.W_OK)):
         recv_problems.append("data dir not writable")
-    if not (os.path.isdir(MEDIA_DIR) and os.access(MEDIA_DIR, os.W_OK)):
-        recv_problems.append("media dir not writable")
+    if CONFIG.get("media_download_enabled", False):
+        if not (os.path.isdir(MEDIA_DIR) and os.access(MEDIA_DIR, os.W_OK)):
+            recv_problems.append("media dir not writable")
     try:
         with open(SESSION_FILE) as f:
             sdata = json.load(f)
@@ -6559,12 +4832,8 @@ def cmd_smoke_test(no_send=False, to_user_id=None):
     if recv_problems:
         _check("receive", "FAIL", "; ".join(recv_problems))
     else:
-        _check("receive", "PASS", "dirs writable, session parses, "
-               "owner + token present")
+        _check("receive", "PASS", "dirs writable, session parses, owner + token present")
 
-    # -- send / media: real proactive legs, their stdout swallowed so
-    # the report stays one line per check; return codes decide, with
-    # the swallowed last line as the failure detail when present.
     def _run_leg(func, *args):
         buf = io.StringIO()
         with contextlib.redirect_stdout(buf):
@@ -6584,25 +4853,26 @@ def cmd_smoke_test(no_send=False, to_user_id=None):
             _check("send", "PASS", f"PROACTIVE_OK to {target}")
         else:
             _check("send", "FAIL", detail)
-        tmp_path = None
-        try:
-            fd, tmp_path = tempfile.mkstemp(suffix=".png", prefix="ilink-smoke-")
-            with os.fdopen(fd, "wb") as f:
-                f.write(base64.b64decode(_SMOKE_PNG_B64))
-            code, detail = _run_leg(cmd_proactive_media, target, tmp_path, 2)
-            if code == 0:
-                _check("media", "PASS", "proactive image OK")
-            else:
-                _check("media", "FAIL", detail)
-        except Exception as e:
-            _check("media", "FAIL", f"media leg error: {type(e).__name__}")
-        finally:
-            if tmp_path:
-                with contextlib.suppress(OSError):
-                    os.unlink(tmp_path)
+        if CONFIG.get("text_only", True):
+            _check("media", "SKIP", "text_only mode")
+        else:
+            tmp_path = None
+            try:
+                fd, tmp_path = tempfile.mkstemp(suffix=".png", prefix="ilink-smoke-")
+                with os.fdopen(fd, "wb") as f:
+                    f.write(base64.b64decode(_SMOKE_PNG_B64))
+                code, detail = _run_leg(cmd_proactive_media, target, tmp_path, 2)
+                if code == 0:
+                    _check("media", "PASS", "proactive image OK")
+                else:
+                    _check("media", "FAIL", detail)
+            except Exception as e:
+                _check("media", "FAIL", f"media leg error: {type(e).__name__}")
+            finally:
+                if tmp_path:
+                    with contextlib.suppress(OSError):
+                        os.unlink(tmp_path)
 
-    # -- ledger: a corrupt ledger fail-closes every keyed send, so it
-    # is a chain failure here, not health's warning.
     try:
         book = _load_send_ledger()
     except LedgerCorrupt as e:
@@ -6627,30 +4897,15 @@ def cmd_smoke_test(no_send=False, to_user_id=None):
 
 
 def _hook_state_dir():
-    """Canonical hook state dir — same expression and default as
-    cmd_health and the example hook script (ILINK_HOOK_STATE is the
-    legacy alias)."""
+    """Canonical hook state dir: env overrides config, else ~/hooks/state."""
     return (os.environ.get("ILINK_HOOK_STATE_DIR")
             or os.environ.get("ILINK_HOOK_STATE")
+            or CONFIG.get("hook_state_dir")
             or os.path.expanduser("~/hooks/state"))
 
 
 def cmd_watchdog(max_age_mins=WATCHDOG_MAX_AGE_MINS):
-    """Dead-man's switch for the hook driver. The hook touches
-    ilink-heartbeat on every run (quiet runs included — they write
-    nothing to poll.log, so the heartbeat is the only proof the hook
-    is alive). If the heartbeat is older than max_age_mins, or has
-    never existed, the hook is presumed dead. Alert transitions are
-    tracked in ilink-watchdog-state.json so a cron driver stays
-    silent on healthy runs, reports the first stale sighting once
-    (WATCHDOG_ALERT), repeats only as WATCHDOG_STALE, and reports
-    recovery once (WATCHDOG_RECOVERED). A maintenance flag file
-    ilink-watchdog-off silences everything — touch it while the
-    bridge is intentionally stopped, remove it after. The flag
-    expires after WATCHDOG_OFF_TTL_SECS (24h, fix4 L-13): a forgotten
-    flag must not silence the watchdog forever — an expired flag is
-    reported once (WATCHDOG_OFF_EXPIRED) and the normal check runs.
-    Exit 0 when fresh, recovered or disabled; 1 when stale."""
+    """Hook heartbeat freshness check (exit 0 fresh/recovered/disabled, 1 stale)."""
     state_dir = _hook_state_dir()
     off_path = os.path.join(state_dir, "ilink-watchdog-off")
     if os.path.exists(off_path):
@@ -6680,7 +4935,7 @@ def cmd_watchdog(max_age_mins=WATCHDOG_MAX_AGE_MINS):
         try:
             _atomic_write(state_path,
                           lambda f: json.dump({"alerted": value}, f),
-                          mode=None)
+                          mode=_file_mode())
         except Exception:
             pass
 
@@ -6697,464 +4952,18 @@ def cmd_watchdog(max_age_mins=WATCHDOG_MAX_AGE_MINS):
         _set_alerted(False)
         print("WATCHDOG_RECOVERED")
         return 0
-    # Fix4 L-13: the hook heartbeat alone cannot see a dead daemon in
-    # hybrid mode — the hook keeps running (and polling, once the lock
-    # is free) while the daemon is gone. If a daemon status file says
-    # the daemon did NOT stop cleanly and its heartbeat is older than
-    # WATCHDOG_DAEMON_STALE_SECS, report it. A "stopped" status (clean
-    # systemctl stop) or no daemon ever having run is not an alert.
-    try:
-        with open(os.path.join(state_dir, DAEMON_STATUS_NAME)) as f:
-            _daemon_poll = json.load(f).get("poll")
-    except Exception:
-        _daemon_poll = None
-    if _daemon_poll is not None and _daemon_poll != "stopped":
-        try:
-            _daemon_age = now - int(os.stat(
-                os.path.join(state_dir, DAEMON_HEARTBEAT_NAME)).st_mtime)
-        except OSError:
-            _daemon_age = None
-        if _daemon_age is not None and _daemon_age > WATCHDOG_DAEMON_STALE_SECS:
-            print(f"WATCHDOG_DAEMON_STALE:daemon heartbeat "
-                  f"{_fmt_age(_daemon_age)} old "
-                  f"(status {_daemon_poll}); hook is alive, daemon is not")
-            return 1
     print(f"WATCHDOG_OK:heartbeat {_fmt_age(age)} old")
     return 0
 
 
-# Chatlog bound (review 2026-12-15, round 4, L-22): chatlog.md had
-# no cap of its own — only the monthly rotate cron trimmed it, so a
-# missed rotate let it grow without bound. Append trims the oldest
-# lines past this many; rotation is still the monthly archiver.
-CHATLOG_MAX_LINES = 5000
-
-
-@contextlib.contextmanager
-def _chatlog_lock():
-    """Exclusive inter-process lock shared by rotate-chatlog and
-    append-chatlog, so a worker appending a line can never race
-    rotation's read-then-replace (a direct append landing between the
-    read and the replace would be silently dropped). Same fail-closed
-    shape as _send_ledger_lock: fcntl unavailable degrades to a
-    no-op only on non-POSIX platforms; a real flock failure raises
-    instead of proceeding unlocked."""
-    fd = None
-    if fcntl is not None:
-        try:
-            fd = os.open(os.path.join(BRIDGE, "chatlog.lock"),
-                         os.O_CREAT | os.O_RDWR, 0o600)
-            fcntl.flock(fd, fcntl.LOCK_EX)
-        except Exception:
-            if fd is not None:
-                os.close(fd)
-            raise
-    try:
-        yield
-    finally:
-        if fd is not None:
-            try:
-                fcntl.flock(fd, fcntl.LOCK_UN)
-            finally:
-                os.close(fd)
-
-
-def cmd_append_chatlog(text=None):
-    """Append text to chatlog.md under the shared chatlog lock (see
-    _chatlog_lock). text defaults to stdin when omitted (the CLI
-    path); tests may pass it directly. Prints APPEND_OK:<lines> (0
-    for empty input) or APPEND_FAILED:<reason>. Exit 0/1. Workers
-    must use this instead of writing chatlog.md directly: a direct
-    append can be silently dropped when rotate-chatlog replaces the
-    file mid-write. chatlog.md holds message text, so it is created
-    0600 (L-03); appends trim the oldest lines past
-    CHATLOG_MAX_LINES, so a missed monthly rotate cannot grow the
-    file without bound (L-22)."""
-    if text is None:
-        text = sys.stdin.read()
-    lines = [ln if ln.endswith("\n") else ln + "\n"
-             for ln in text.splitlines()]
-    if not lines:
-        print("APPEND_OK:0")
-        return 0
-    path = os.path.join(BRIDGE, "chatlog.md")
-    try:
-        os.makedirs(BRIDGE, exist_ok=True)
-        with _chatlog_lock():
-            if not os.path.exists(path):
-                # Created 0600 from the first byte (L-03): a plain
-                # open(path, "a") would create it 0644.
-                fd = os.open(path, os.O_WRONLY | os.O_CREAT, 0o600)
-                os.close(fd)
-            with open(path, "a") as f:
-                f.writelines(lines)
-            _trim_chatlog(path)
-    except OSError as e:
-        print(f"APPEND_FAILED:{type(e).__name__}: {e}")
-        return 1
-    print(f"APPEND_OK:{len(lines)}")
-    return 0
-
-
-def _trim_chatlog(path):
-    """Drop the oldest lines past CHATLOG_MAX_LINES, keeping the
-    newest (L-22). Called with the chatlog lock held. Best-effort:
-    a trim failure must not turn a successful append into
-    APPEND_FAILED — the next append retries, and rotation still
-    archives past months."""
-    try:
-        with open(path) as f:
-            all_lines = f.readlines()
-    except OSError:
-        return
-    if len(all_lines) <= CHATLOG_MAX_LINES:
-        return
-    try:
-        keep = all_lines[-CHATLOG_MAX_LINES:]
-        _atomic_write(path, lambda f: f.writelines(keep))
-    except OSError as e:
-        print(f"WARNING: chatlog trim failed: {type(e).__name__}: {e}",
-              file=sys.stderr, flush=True)
-
-
-def cmd_rotate_chatlog():
-    """Archive chatlog.md lines from past months into per-month files
-    (chatlog-YYYY-MM.md), keeping current-month and undated lines in
-    place. Idempotent: a second run finds nothing old and prints
-    ROTATE_NOTHING — and a run that crashed after appending to an
-    archive but before replacing chatlog.md does not duplicate lines
-    on retry: each archive is read back and only lines not already
-    there are appended (multiset dedupe, so two genuinely identical
-    source lines still archive twice), and every archive update and
-    the chatlog replace go through _atomic_write (tmp + fsync +
-    replace + dir fsync, 0600). The worker reads the last 30 lines
-    of chatlog.md, which rotation never breaks — current-month lines
-    stay, and archives are named by month for manual lookup. A
-    missing chatlog is ROTATE_NOTHING, not an error. Exit 0 on
-    success or nothing to do, 1 only on a write failure. Holds the
-    shared chatlog lock for the whole read-then-replace, so a worker
-    append via append-chatlog can never be dropped by the replace."""
-    with _chatlog_lock():
-        return _rotate_chatlog_inner()
-
-
-def _rotate_chatlog_inner():
-    """Rotation body; called only with the shared chatlog lock held
-    (see cmd_rotate_chatlog)."""
-    path = os.path.join(BRIDGE, "chatlog.md")
-    try:
-        with open(path) as f:
-            lines = f.readlines()
-    except FileNotFoundError:
-        print("ROTATE_NOTHING:no chatlog")
-        return 0
-    cur_month = time.strftime("%Y-%m", time.localtime())
-    keep = []
-    archived = {}
-    for line in lines:
-        m = re.match(r"\[(\d{4}-\d{2})-\d{2}", line)
-        month = m.group(1) if m else None
-        if month and month != cur_month:
-            archived.setdefault(month, []).append(line)
-        else:
-            keep.append(line)
-    if not archived:
-        print("ROTATE_NOTHING:nothing from past months")
-        return 0
-    try:
-        for month, mls in sorted(archived.items()):
-            archive = os.path.join(BRIDGE, f"chatlog-{month}.md")
-            try:
-                with open(archive) as f:
-                    existing = f.readlines()
-            except FileNotFoundError:
-                existing = []
-            have = Counter(existing)
-            new = []
-            for line in mls:
-                if have[line] > 0:
-                    # One copy already in the archive covers this
-                    # occurrence (crashed retry); do not count lines
-                    # staged in this run as already archived, or a
-                    # genuine second identical line would be dropped.
-                    have[line] -= 1
-                else:
-                    new.append(line)
-            if new:
-                # L-14: archive through _atomic_write (tmp + fsync +
-                # replace + dir fsync, 0600) instead of a bare
-                # open/write/replace — a power loss must not drop
-                # already-archived lines.
-                content = existing + new
-                _atomic_write(archive,
-                              lambda f, c=content: f.writelines(c))
-        _atomic_write(path, lambda f: f.writelines(keep))
-    except OSError as e:
-        print(f"ROTATE_FAILED:{type(e).__name__}")
-        return 1
-    total = sum(len(v) for v in archived.values())
-    print(f"ROTATE_OK:archived {total} line(s) into "
-          f"{len(archived)} month file(s)")
-    return 0
-
-
-def _load_update_manifest():
-    """The manifest update-to wrote for its latest install
-    ({tag, created_at, files: [{kind, target, backup, sha256}]}) —
-    {} when there is none (pre-manifest installs, port-script
-    backups) or it is corrupt. A missing manifest is not an error:
-    rollback falls back to the legacy newest-backup search."""
-    try:
-        with open(UPDATE_MANIFEST_FILE) as f:
-            data = json.load(f)
-        return data if isinstance(data, dict) else {}
-    except Exception:
-        return {}
-
-
-def _manifest_backup_for(manifest, kind, target):
-    """The manifest entry for (kind, target), or None."""
-    for entry in manifest.get("files") or []:
-        if (isinstance(entry, dict) and entry.get("kind") == kind
-                and entry.get("target") == target):
-            return entry
-    return None
-
-
-def _prune_backups(target, keep=UPDATE_BACKUP_KEEP):
-    """Delete '.bak-*' files next to <target> beyond the newest
-    <keep> (by mtime). Best-effort; returns the number deleted.
-    The newest backup — the one the latest manifest points at —
-    is never among the deleted. Run at the end of update-to and
-    rollback so backups do not pile up without bound (review
-    2026-12-15, M-39 / L-32)."""
-    d = os.path.dirname(target) or "."
-    base = os.path.basename(target) + ".bak-"
-    try:
-        names = [n for n in os.listdir(d)
-                 if n.startswith(base)
-                 and os.path.isfile(os.path.join(d, n))]
-    except OSError:
-        return 0
-    if len(names) <= keep:
-        return 0
-    names.sort(key=lambda n: os.stat(os.path.join(d, n)).st_mtime,
-               reverse=True)
-    deleted = 0
-    for n in names[keep:]:
-        try:
-            os.remove(os.path.join(d, n))
-            deleted += 1
-        except OSError:
-            pass
-    return deleted
-
-
-def _newest_backup(target):
-    """Newest '<target>.bak-*' file by mtime, or None. Covers both
-    backup schemes: update-to's '.bak-<tag>' and the port script's
-    '.bak-<date>-<label>'. Pre-rollback copies ('.bak-pre-rollback-*')
-    are valid sources too — rolling back twice returns to the state
-    before the first rollback."""
-    d = os.path.dirname(target) or "."
-    base = os.path.basename(target) + ".bak-"
-    try:
-        names = os.listdir(d)
-    except OSError:
-        return None
-    cands = [os.path.join(d, n) for n in names
-             if n.startswith(base) and os.path.isfile(os.path.join(d, n))]
-    if not cands:
-        return None
-    return max(cands, key=lambda p: os.stat(p).st_mtime)
-
-
-def cmd_rollback(hook_dir=None, script_path=None):
-    """Restore ilink.py (and, with --hook-dir, the hook scripts) from
-    the backup update-to left behind. All-or-nothing: every target
-    must have a backup and every backup must verify (compile check
-    for ilink.py, bash -n for hook scripts) before anything is
-    swapped. When the latest update-to wrote a manifest, the backup
-    it names is used and its sha256 is verified first — a manifest
-    entry whose backup is missing or whose hash mismatches fails
-    the rollback outright instead of silently restoring some other
-    (possibly ancient or foreign) .bak-* file; without a manifest
-    entry the legacy newest-by-mtime search applies. Current files
-    are first copied to '.bak-pre-rollback-<epoch>' so a rollback
-    is itself reversible. State files are never touched (same rule
-    as update-to). A failure mid-swap restores the already-swapped
-    files from their .bak-pre-rollback copies (a restore that itself
-    fails is reported as ROLLBACK_INCOMPLETE, never as success).
-    After swapping, BRIDGE/AGENTS.md.new is archived (it describes
-    the rolled-back version's contract, not the restored one) and
-    any update_offer marker is cleared (its tag no longer matches
-    the installed version). Old .bak-* files beyond the newest 10
-    per target are pruned. The restored script's health --offline
-    runs best-effort and its verdict is reported (HEALTH:<verdict>)
-    without changing the exit code. Prints ROLLBACK_OK:<backup>
-    plus RESTORED lines, or ROLLBACK_FAILED:<reason>. Exit 0/1."""
-    if script_path is None:
-        script_path = os.path.abspath(__file__)
-    targets = [("ilink.py", script_path)]
-    if hook_dir:
-        for name in HOOK_SCRIPT_FILES:
-            targets.append((name, os.path.join(hook_dir, name)))
-    manifest = _load_update_manifest()
-    plan = []  # (kind, target, backup, content)
-    for kind, target in targets:
-        entry = _manifest_backup_for(manifest, kind, target)
-        backup = None
-        if entry is not None:
-            # Manifest-bound: fail closed on a missing or tampered
-            # backup rather than falling back to an unrelated file.
-            cand = entry.get("backup") or ""
-            if not cand or not os.path.isfile(cand):
-                print(f"ROLLBACK_FAILED:manifest:backup-missing:{kind}")
-                return 1
-            import hashlib
-            try:
-                with open(cand, "rb") as f:
-                    digest = hashlib.sha256(f.read()).hexdigest()
-            except OSError as e:
-                print(f"ROLLBACK_FAILED:read:{kind}:{type(e).__name__}")
-                return 1
-            if digest != entry.get("sha256"):
-                print(f"ROLLBACK_FAILED:verify:hash_mismatch:{kind}")
-                return 1
-            backup = cand
-        if backup is None:
-            backup = _newest_backup(target)
-        if backup is None:
-            print(f"ROLLBACK_FAILED:no-backup:{kind}")
-            return 1
-        try:
-            with open(backup) as f:
-                content = f.read()
-        except OSError as e:
-            print(f"ROLLBACK_FAILED:read:{kind}:{type(e).__name__}")
-            return 1
-        err = (_verify_python_source(content) if kind == "ilink.py"
-               else _verify_shell_source(content))
-        if err:
-            print(f"ROLLBACK_FAILED:verify:{kind}:{err[:200]}")
-            return 1
-        plan.append((kind, target, backup, content))
-    swapped = []  # (target, pre-rollback backup or None, mode): only
-    # files already swapped are restored below, so a failure on the
-    # first file leaves nothing to undo and a failure on a later
-    # file does not leave a half-rolled-back mix of versions.
-    try:
-        for kind, target, backup, content in plan:
-            pre = None
-            try:
-                mode = os.stat(target).st_mode & 0o777
-            except OSError:
-                mode = 0o644
-            if os.path.exists(target):
-                pre = target + f".bak-pre-rollback-{int(time.time())}"
-                with open(target) as f:
-                    cur = f.read()
-                # Atomic pre-copy, like update-to's backups: never
-                # truncate an existing .bak-pre-rollback file.
-                _atomic_write(pre, lambda f, c=cur: f.write(c),
-                              mode=mode)
-            _atomic_write(target,
-                          lambda f, c=content: f.write(c), mode=mode)
-            swapped.append((target, pre, mode))
-    except Exception as e:
-        failed = []
-        for target, pre, mode in swapped:
-            try:
-                if pre:
-                    os.replace(pre, target)
-                    try:
-                        os.chmod(target, mode)
-                    except OSError:
-                        pass
-                else:
-                    os.remove(target)
-            except OSError as restore_err:
-                failed.append(f"{target}:{restore_err}")
-        print(f"ROLLBACK_FAILED:swap:{e}")
-        if failed:
-            print(f"ROLLBACK_INCOMPLETE:{';'.join(failed)}")
-        return 1
-    # The rolled-back version's contract file must not linger next
-    # to the restored old code: archive it for manual inspection.
-    # Likewise the update offer for the rolled-back tag is stale.
-    agents_new = os.path.join(BRIDGE, "AGENTS.md.new")
-    agents_archived = None
-    if os.path.exists(agents_new):
-        agents_archived = (agents_new
-                           + f".pre-rollback-{int(time.time())}")
-        try:
-            os.replace(agents_new, agents_archived)
-        except OSError:
-            agents_archived = None
-    offer_cleared = False
-    if os.path.exists(UPDATE_OFFER_FILE):
-        _clear_update_offer()
-        offer_cleared = True
-    # Best-effort health check of the restored script: it proves the
-    # restored file not only compiles but runs. Informational only —
-    # a stale token makes health return 2, which must not fail a
-    # restore that itself succeeded, so the verdict never changes
-    # this command's exit code.
-    health_verdict = None
-    try:
-        import subprocess
-        proc = subprocess.run(
-            [sys.executable, script_path, "health", "--offline"],
-            capture_output=True, text=True, timeout=30)
-        for line in proc.stdout.splitlines():
-            if line.startswith("verdict: "):
-                health_verdict = line.split("verdict: ", 1)[1]
-                break
-    except Exception:
-        pass
-    print(f"ROLLBACK_OK:{os.path.basename(plan[0][2])}")
-    for kind, target, backup, content in plan:
-        print(f"RESTORED:{kind} from {os.path.basename(backup)}")
-    if agents_archived:
-        print("CONTRACT:AGENTS.md.new:archived:"
-              f"{os.path.basename(agents_archived)}")
-    if offer_cleared:
-        print("UPDATE_OFFER:cleared")
-    for kind, target, backup, content in plan:
-        pruned = _prune_backups(target)
-        if pruned:
-            print(f"PRUNED_BACKUPS:{kind}:{pruned}")
-    if health_verdict:
-        print(f"HEALTH:{health_verdict}")
-    return 0
-
-
 def cmd_stats():
-    """Offline snapshot from local files only (no server calls, so it
-    works while the bridge is down). Today's chatlog exchanges and
-    send-audit outcomes (local-midnight boundary), send-ledger size,
-    quote-cache size, media dir usage, session age, and queue backlog
-    (same strict queue rule as health). A missing file is a zero,
-    never a failure — stats is a diagnostic, so exit code is always
-    0."""
+    """Offline snapshot from local files only (no server calls, no message bodies)."""
     today = time.strftime("%Y-%m-%d", time.localtime())
     try:
         today_start = int(time.mktime(time.strptime(today, "%Y-%m-%d")))
     except Exception:
         today_start = 0
     out = ["STATS"]
-    user_n = bot_n = 0
-    try:
-        with open(os.path.join(BRIDGE, "chatlog.md")) as f:
-            for line in f:
-                if line.startswith(f"[{today}"):
-                    if "] 用户：" in line:
-                        user_n += 1
-                    elif "] 我：" in line:
-                        bot_n += 1
-    except OSError:
-        pass
-    out.append(f"chatlog today: {user_n} user / {bot_n} bot lines")
     ok_n = fail_n = 0
     try:
         with open(SEND_AUDIT_FILE) as f:
@@ -7168,9 +4977,6 @@ def cmd_stats():
                     else:
                         fail_n += 1
                 except (ValueError, AttributeError, TypeError):
-                    # A corrupt audit line (non-numeric ts, a JSON
-                    # array instead of an object, ...) must never
-                    # crash stats: skip it and keep counting.
                     continue
     except OSError:
         pass
@@ -7182,12 +4988,6 @@ def cmd_stats():
     except Exception:
         out.append("ledger: unreadable")
     try:
-        cache = _load_quote_cache()
-        out.append(f"quote cache: {len(cache['by_id'])} entries, "
-                   f"{len(cache['by_svr'])} svr mappings")
-    except Exception:
-        out.append("quote cache: unreadable")
-    try:
         names = os.listdir(MEDIA_DIR)
         total = 0
         for name in names:
@@ -7198,7 +4998,7 @@ def cmd_stats():
         out.append(f"media: {len(names)} file(s), "
                    f"{total / (1024 * 1024):.1f} MB")
     except OSError:
-        out.append("media: no dir yet")
+        out.append("media: disabled/none")
     try:
         sess = load_session()
         if sess and sess.get("login_at"):
@@ -7222,14 +5022,9 @@ def cmd_stats():
 
 
 def cmd_preflight():
-    """Pre-login environment check for first-time deployers: Python
-    version (>= 3.10), cryptography importable (media decryption
-    depends on it — a missing module once broke decryption silently),
-    network reachability to the iLink API host (any HTTP response at
-    all, even an error status, proves network + TLS work), and data /
-    media dir writability. No login needed, no state touched.
-    Prints PREFLIGHT lines + PREFLIGHT_OK / PREFLIGHT_FAILED.
-    Exit 0/1."""
+    """Pre-login environment check: Python >= 3.10, cryptography importable,
+    iLink API reachability, and data dir writability (media dir checked only
+    when media download is enabled)."""
     results = []
 
     def _check(name, ok, detail):
@@ -7241,7 +5036,7 @@ def cmd_preflight():
         _check("python", False,
                f"{'.'.join(map(str, sys.version_info[:3]))} < 3.10")
     try:
-        import cryptography  # noqa: F401  (presence is the check)
+        import cryptography  # noqa: F401
         _check("cryptography", True, "importable")
     except ImportError:
         _check("cryptography", False,
@@ -7253,7 +5048,10 @@ def cmd_preflight():
         _check("network", True, "ilinkai answered (HTTP error status)")
     except Exception as e:
         _check("network", False, f"unreachable: {type(e).__name__}")
-    for name, path in (("data dir", BRIDGE), ("media dir", MEDIA_DIR)):
+    dirs_to_check = [("data dir", BRIDGE)]
+    if CONFIG.get("media_download_enabled", False):
+        dirs_to_check.append(("media dir", MEDIA_DIR))
+    for name, path in dirs_to_check:
         if os.path.isdir(path) and os.access(path, os.W_OK):
             _check(name, True, path)
         else:
@@ -7268,13 +5066,48 @@ def cmd_preflight():
     return 0
 
 
+def cmd_prune_logs():
+    """Rotate and prune relay.log, send_audit.jsonl, and poll.log per config."""
+    _prune_all_logs()
+    print("PRUNE_LOGS_OK")
+    return 0
+
+
+def cmd_log_event(event, status="ok", msg_type=None, code=None):
+    """CLI helper to append one structured body-free event log record."""
+    _log_event(event, status=status, msg_type=msg_type, code=code)
+    return 0
+
+
+def cmd_config_show():
+    """Print resolved non-sensitive configuration as JSON."""
+    out = dict(CONFIG)
+    out["file_mode"] = oct(out["file_mode"])
+    out["dir_mode"] = oct(out["dir_mode"])
+    out["extra_allowed_user_ids_count"] = len(out.pop("extra_allowed_user_ids", []))
+    print(json.dumps(out, ensure_ascii=False, indent=2))
+    return 0
+
+
+def cmd_config_get(key):
+    """Print one resolved configuration value (for shell scripts)."""
+    if key not in CONFIG or key == "extra_allowed_user_ids":
+        print(f"CONFIG_KEY_UNKNOWN:{key}", file=sys.stderr)
+        return 2
+    val = CONFIG[key]
+    if isinstance(val, bool):
+        print("true" if val else "false")
+    elif key in ("file_mode", "dir_mode"):
+        print(oct(val))
+    elif isinstance(val, list):
+        print(json.dumps(val, ensure_ascii=False))
+    else:
+        print(val if val is not None else "")
+    return 0
+
+
 def _pop_key(args):
-    """Extract a trailing '--key <id>' pair from an argv tail.
-    Returns (key_or_None, remaining_args, missing_value): a '--key'
-    with no following value is an error (round 4, M-10) — the old
-    code silently ignored it and sent keyless, i.e. with zero
-    idempotency protection, after a plain argument slip. Callers
-    must treat missing_value as usage error (exit 2)."""
+    """Extract a trailing '--key <id>' pair from an argv tail."""
     rest = list(args)
     key = None
     missing = False
@@ -7290,13 +5123,6 @@ def _pop_key(args):
 
 
 def _int_arg(value, usage, min_value=None):
-    """Parse an int CLI arg; on failure print usage and return None
-    (callers return exit 2) instead of an uncaught ValueError. With
-    min_value set, a value below it is the same usage error — a
-    negative wait/watchdog age/prune bound used to sail through and
-    misbehave (login -5 timed out at once; watchdog --max-age-mins
-    -1 reported everything stale; prune --max-age-days -1 deleted
-    everything unreferenced) (review 2026-12-15, round 4, L-27)."""
     try:
         n = int(value)
     except (TypeError, ValueError):
@@ -7309,18 +5135,26 @@ def _int_arg(value, usage, min_value=None):
 
 
 def _need(argv, n, usage):
-    """Arg-count guard: missing args print usage to stderr and exit 2
-    instead of raising a bare IndexError traceback."""
     if len(argv) < n:
         print(f"usage: {usage}", file=sys.stderr)
         return False
     return True
 
 
+_DISABLED_COMMANDS = frozenset({
+    "version-check", "update-to", "update-offer-check",
+    "subscribe", "unsubscribe", "rollback",
+    "daemon", "append-chatlog", "rotate-chatlog",
+})
+
+
 def main(argv):
-    """CLI dispatch. Returns an exit code (does not call sys.exit itself,
-    so tests can call it directly)."""
+    """CLI dispatch. Returns an exit code (does not call sys.exit itself)."""
     cmd = argv[1] if len(argv) > 1 else ""
+    if cmd in _DISABLED_COMMANDS:
+        print(f"COMMAND_DISABLED:{cmd}: feature removed in slim-forwarder",
+              file=sys.stderr)
+        return 2
     if cmd == "qrcode":
         return cmd_qrcode()
     if cmd == "login":
@@ -7342,7 +5176,7 @@ def main(argv):
             if secs is None:
                 return 2
         else:
-            secs = BIND_DEFAULT_SECONDS
+            secs = CONFIG.get("bind_window_seconds", BIND_DEFAULT_SECONDS)
         return cmd_bind(secs, force="--force" in argv[2:])
     if cmd == "poll":
         return cmd_poll()
@@ -7372,34 +5206,47 @@ def main(argv):
                     return 2
                 age = parsed
         return cmd_watchdog(age)
-    if cmd == "rotate-chatlog":
-        return cmd_rotate_chatlog()
-    if cmd == "append-chatlog":
-        return cmd_append_chatlog()
-    if cmd == "rollback":
-        hook_dir = None
-        args = argv[2:]
-        for i, a in enumerate(args):
-            if a == "--hook-dir" and i + 1 < len(args):
-                hook_dir = args[i + 1]
-        return cmd_rollback(hook_dir=hook_dir)
     if cmd == "stats":
         return cmd_stats()
     if cmd == "preflight":
         return cmd_preflight()
+    if cmd == "prune-logs":
+        return cmd_prune_logs()
+    if cmd == "log-event":
+        if not _need(argv, 3, "ilink.py log-event <event> [status] [msg_type] [code]"):
+            return 2
+        ev = argv[2]
+        st = argv[3] if len(argv) > 3 else "ok"
+        mt = argv[4] if len(argv) > 4 and argv[4] != "-" else None
+        cd = argv[5] if len(argv) > 5 and argv[5] != "-" else None
+        return cmd_log_event(ev, st, mt, cd)
+    if cmd == "config-show":
+        return cmd_config_show()
+    if cmd == "config-get":
+        if not _need(argv, 3, "ilink.py config-get <key>"):
+            return 2
+        return cmd_config_get(argv[2])
     if cmd == "prune-media":
         dry_run = "--dry-run" in argv
-        age = MEDIA_PRUNE_MAX_AGE_DAYS
-        total_mb = MEDIA_PRUNE_MAX_TOTAL_BYTES // (1024 * 1024)
+        age_hours = None
+        age_days = None
+        total_mb = CONFIG.get("media_max_total_mb", 100)
         args = [a for a in argv[2:] if a != "--dry-run"]
         for i, a in enumerate(args):
+            if a == "--max-age-hours" and i + 1 < len(args):
+                parsed = _int_arg(args[i + 1],
+                                  "ilink.py prune-media [--max-age-hours H]",
+                                  min_value=0)
+                if parsed is None:
+                    return 2
+                age_hours = parsed
             if a == "--max-age-days" and i + 1 < len(args):
                 parsed = _int_arg(args[i + 1],
                                   "ilink.py prune-media [--max-age-days N]",
                                   min_value=0)
                 if parsed is None:
                     return 2
-                age = parsed
+                age_days = parsed
             if a == "--max-total-mb" and i + 1 < len(args):
                 parsed = _int_arg(args[i + 1],
                                   "ilink.py prune-media [--max-total-mb N]",
@@ -7407,35 +5254,10 @@ def main(argv):
                 if parsed is None:
                     return 2
                 total_mb = parsed
-        # L-19: a negative limit would move the cutoff into the
-        # future / below zero and delete everything unreferenced.
-        if age < 0 or total_mb < 0:
-            print("usage: ilink.py prune-media [--max-age-days N] "
-                  "[--max-total-mb N] (N must be >= 0)", file=sys.stderr)
-            return 2
-        return cmd_prune_media(age, total_mb * 1024 * 1024, dry_run)
-    if cmd == "version-check":
-        return cmd_version_check(notify="--notify" in argv)
-    if cmd == "update-offer-check":
-        owner = argv[2] if len(argv) > 2 else None
-        return cmd_update_offer_check(owner)
-    if cmd == "update-to":
-        if not _need(argv, 3, "ilink.py update-to <tag> [--hook-dir <dir>]"):
-            return 2
-        hook_dir = None
-        args = argv[3:]
-        for i, a in enumerate(args):
-            if a == "--hook-dir" and i + 1 < len(args):
-                hook_dir = args[i + 1]
-        return cmd_update_to(argv[2], hook_dir=hook_dir)
-    if cmd == "subscribe":
-        if not _need(argv, 3, "ilink.py subscribe <owner_id>"):
-            return 2
-        return cmd_subscribe(argv[2])
-    if cmd == "unsubscribe":
-        if not _need(argv, 3, "ilink.py unsubscribe <owner_id>"):
-            return 2
-        return cmd_unsubscribe(argv[2])
+        return cmd_prune_media(max_age_days=age_days,
+                               max_total_bytes=total_mb * 1024 * 1024,
+                               dry_run=dry_run,
+                               max_age_hours=age_hours)
     if cmd == "send":
         if not _need(argv, 5, "ilink.py send <to> <ctx> <text> [--key <id>]"):
             return 2
@@ -7460,13 +5282,6 @@ def main(argv):
         return cmd_typing(argv[2], argv[3])
     if cmd == "warm-typing":
         return cmd_warm_typing()
-    if cmd == "daemon":
-        state_dir = None
-        args = [a for a in argv[2:] if a != "--once"]
-        for i, a in enumerate(args):
-            if a == "--state-dir" and i + 1 < len(args):
-                state_dir = args[i + 1]
-        return cmd_daemon(state_dir=state_dir, once="--once" in argv)
     if cmd in ("send-image", "send-file", "send-video"):
         if not _need(argv, 5, f"ilink.py {cmd} <to> <ctx> <path> [--key <id>]"):
             return 2
@@ -7492,18 +5307,7 @@ def main(argv):
                                 min_value=0)
             if playtime is None:
                 return 2
-        else:
-            playtime = 0
-        # Args are still validated above (bad usage exits 2, as before),
-        # but the send itself is refused: the iLink channel silently
-        # drops outbound voice items — the API returns success but the
-        # client never renders them (verified live 2026-10-22) — so
-        # cmd_send_media would print SEND_OK for a message nobody
-        # receives. Refuse outright instead of lying; send audio as
-        # FILE (wav) via send-file. The item builder stays in place
-        # for the day the channel delivers voice (review 2026-12-10,
-        # round 3).
-        print("VOICE_UNSUPPORTED: outbound voice is silently dropped by the channel; send audio as FILE (wav) via send-file")
+        print("VOICE_UNSUPPORTED: outbound voice is unsupported")
         return 1
     if cmd in ("proactive-image", "proactive-file", "proactive-video"):
         if not _need(argv, 4, f"ilink.py {cmd} <to> <path> [--key <id>]"):
@@ -7530,23 +5334,12 @@ def main(argv):
                                 min_value=0)
             if playtime is None:
                 return 2
-        else:
-            playtime = 0
-        # See send-voice above: same silent-drop, same refusal.
-        print("VOICE_UNSUPPORTED: outbound voice is silently dropped by the channel; send audio as FILE (wav) via proactive-file")
+        print("VOICE_UNSUPPORTED: outbound voice is unsupported")
         return 1
-    # L-28: unknown commands used to dump the whole ~100-line module
-    # docstring — exit code 2 was right, but the output was unusable
-    # for scripts. One usage line + the command list, on stderr like
-    # every other usage error.
     print("usage: ilink.py <command> [args]  (commands: qrcode login "
-          "bind poll commit fetch-media health smoke-test watchdog "
-          "rotate-chatlog append-chatlog rollback stats preflight "
-          "prune-media version-check update-to update-offer-check "
-          "subscribe unsubscribe send proactive typing warm-typing "
-          "daemon send-image send-file send-video send-voice "
-          "proactive-image proactive-file proactive-video "
-          "proactive-voice)", file=sys.stderr)
+          "bind poll commit send proactive typing warm-typing health "
+          "smoke-test watchdog stats preflight fetch-media prune-media "
+          "prune-logs log-event config-show config-get)", file=sys.stderr)
     return 2
 
 

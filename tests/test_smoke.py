@@ -93,13 +93,11 @@ class SmokeTest(unittest.TestCase):
             code, out = run_smoke()
         self.assertEqual(code, 0)
         self.assertIn("SMOKE_OK", out)
-        for leg in ("login", "receive", "send", "media", "ledger"):
+        for leg in ("login", "receive", "send", "ledger"):
             self.assertIn(f"SMOKE {leg}: PASS", out)
+        self.assertIn("SMOKE media: SKIP (text_only mode)", out)
         pro_mock.assert_called_once_with("o1", ilink._SMOKE_TEXT)
-        margs = media_mock.call_args[0]
-        self.assertEqual(margs[0], "o1")
-        self.assertTrue(margs[1].endswith(".png"))
-        self.assertEqual(margs[2], 2)
+        media_mock.assert_not_called()
 
     def test_login_expired_reports_only(self):
         api_m, pro_m, media_m = self._patched({"code": -14})
@@ -119,9 +117,13 @@ class SmokeTest(unittest.TestCase):
         self.assertIn("SMOKE_FAILED: send", out)
 
     def test_media_failed(self):
-        api_m, pro_m, media_m = self._patched({"typing_ticket": "T"}, media_ret=1)
-        with api_m, pro_m, media_m:
-            code, out = run_smoke()
+        ilink.CONFIG["text_only"] = False
+        try:
+            api_m, pro_m, media_m = self._patched({"typing_ticket": "T"}, media_ret=1)
+            with api_m, pro_m, media_m:
+                code, out = run_smoke()
+        finally:
+            ilink.CONFIG["text_only"] = True
         self.assertEqual(code, 1)
         self.assertIn("SMOKE media: FAIL", out)
         self.assertIn("SMOKE_FAILED: media", out)

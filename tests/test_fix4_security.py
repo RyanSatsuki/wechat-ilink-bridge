@@ -108,8 +108,8 @@ class ValidateMediaUrlTest(unittest.TestCase):
 
             return Resp()
 
-        orig = urllib.request.urlopen
-        urllib.request.urlopen = fake_urlopen
+        orig = ilink._API_OPENER.open
+        ilink._API_OPENER.open = fake_urlopen
         try:
             out = ilink._follow_login_redirect(
                 "https://ilinkai.weixin.qq.com/login/ok")
@@ -125,11 +125,13 @@ class ValidateMediaUrlTest(unittest.TestCase):
             out = ilink._follow_login_redirect("//evil.example/x")
             self.assertEqual(out, {})
         finally:
-            urllib.request.urlopen = orig
+            ilink._API_OPENER.open = orig
 
 
 class DownloadDisallowedUrlTest(unittest.TestCase):
     def test_file_url_and_internal_ip_refused_without_fetch(self):
+        ilink.CONFIG["media_download_enabled"] = True
+        self.addCleanup(ilink.reload_config, None)
         for url in ("file:///etc/hostname",
                     "http://169.254.169.254/latest/meta-data/",
                     "https://example.invalid/x.jpg"):
@@ -144,6 +146,8 @@ class DownloadDisallowedUrlTest(unittest.TestCase):
 
 class MediaExtSanitizeTest(unittest.TestCase):
     def setUp(self):
+        ilink.CONFIG["media_download_enabled"] = True
+        self.addCleanup(ilink.reload_config, None)
         self._orig_range = ilink._http_get_range
         self.plaintext = b"hello world!!!!!"  # exactly one AES block
         self.ciphertext = ilink._aes_ecb_encrypt(self.plaintext, b"\x00" * 16)
@@ -268,160 +272,10 @@ class AtomicWriteTest(unittest.TestCase):
         self.assertEqual(stat.S_IMODE(os.stat(d).st_mode), 0o700)
 
 
-class GithubCapsTest(unittest.TestCase):
-    class ChunkResp:
-        def __init__(self, payload):
-            self._payload = payload
-            self._off = 0
-
-        def __enter__(self):
-            return self
-
-        def __exit__(self, *a):
-            return False
-
-        def read(self, amt=-1):
-            if self._off >= len(self._payload):
-                return b""
-            chunk = self._payload[self._off:self._off + amt]
-            self._off += len(chunk)
-            return chunk
-
-    def _run_with_body(self, fn, body):
-        orig = urllib.request.urlopen
-        urllib.request.urlopen = lambda req, timeout=None: self.ChunkResp(body)
-        try:
-            return fn("https://example.invalid/x")
-        finally:
-            urllib.request.urlopen = orig
-
-    def test_text_under_limit_ok_over_limit_none(self):
-        self.assertEqual(
-            self._run_with_body(ilink._github_get_text, b"hello"),
-            "hello")
-        big = b"x" * (ilink._GITHUB_MAX_TEXT_BYTES + 1)
-        self.assertIsNone(self._run_with_body(ilink._github_get_text, big))
-
-    def test_json_under_limit_ok_over_limit_none(self):
-        small = json.dumps({"tag_name": "v1.3.0"}).encode()
-        self.assertEqual(
-            self._run_with_body(ilink._github_get_json, small),
-            {"tag_name": "v1.3.0"})
-        big = b" " * (ilink._GITHUB_MAX_JSON_BYTES + 1)
-        self.assertIsNone(self._run_with_body(ilink._github_get_json, big))
 
 
-class ReleaseSha256Test(unittest.TestCase):
-    def test_hook_and_agents_hashes_parsed(self):
-        digest = "ab" * 32
-        body = ("ilink.py sha256: " + "cd" * 32 + "\n"
-                "ilink-watch.sh sha256: " + digest + "\n"
-                "AGENTS.md sha256: " + "12" * 32 + "\n")
-        with mock.patch.object(ilink, "_github_get_json",
-                               return_value={"body": body}):
-            self.assertEqual(
-                ilink._release_sha256("v9.9.9", "ilink-watch.sh"), digest)
-            self.assertEqual(
-                ilink._release_sha256("v9.9.9", "AGENTS.md"), "12" * 32)
-            self.assertEqual(
-                ilink._release_sha256("v9.9.9", "ilink-warm-wait.sh"),
-                None)
-            self.assertEqual(
-                ilink._release_ilink_sha256("v9.9.9"), "cd" * 32)
 
 
-class UpdateHookHashTest(unittest.TestCase):
-    OLD_ILINK = 'VERSION = "1.2.0"\nprint("old")\n'
-    NEW_ILINK = 'VERSION = "1.3.0"\nprint("new")\n'
-    OLD_SH = "#!/usr/bin/env bash\necho old\n"
-    NEW_SH = "#!/usr/bin/env bash\necho new\n"
-
-    def setUp(self):
-        self.dir = tempfile.mkdtemp(prefix="ilink-fix4sec-update-")
-        ilink.BRIDGE = DATA_DIR
-        ilink.VERSION = "1.2.0"
-        ilink.UPDATE_OFFER_FILE = os.path.join(DATA_DIR, "update_offer.json")
-        for name in os.listdir(DATA_DIR):
-            path = os.path.join(DATA_DIR, name)
-            if os.path.isfile(path):
-                os.remove(path)
-        self.script = os.path.join(self.dir, "ilink.py")
-        with open(self.script, "w") as f:
-            f.write(self.OLD_ILINK)
-        self.hook_dir = os.path.join(self.dir, "hooks")
-        os.makedirs(self.hook_dir, exist_ok=True)
-        for name in ("ilink-watch.sh", "ilink-warm-wait.sh"):
-            with open(os.path.join(self.hook_dir, name), "w") as f:
-                f.write(self.OLD_SH)
-        self._real_json = ilink._github_get_json
-        self._real_text = ilink._github_get_text
-        self.body = {"body": None}
-
-        def fake_get_json(url):
-            if "compare" in url:
-                return {"files": [{"filename": "ilink.py"},
-                                  {"filename": "examples/muse-hook/ilink-watch.sh"}]}
-            if "/releases/tags/" in url:
-                return self.body
-            raise AssertionError(f"unexpected json url: {url}")
-
-        def fake_get_text(url):
-            if url.endswith("/ilink.py"):
-                return self.NEW_ILINK
-            if url.endswith("examples/muse-hook/ilink-watch.sh"):
-                return self.NEW_SH
-            raise AssertionError(f"unexpected text url: {url}")
-
-        ilink._github_get_json = fake_get_json
-        ilink._github_get_text = fake_get_text
-        self.addCleanup(self._restore)
-
-    def _restore(self):
-        ilink._github_get_json = self._real_json
-        ilink._github_get_text = self._real_text
-
-    def _run(self):
-        buf = io.StringIO()
-        with contextlib.redirect_stdout(buf):
-            code = ilink.cmd_update_to("v1.3.0", hook_dir=self.hook_dir,
-                                       script_path=self.script)
-        return code, buf.getvalue()
-
-    def _ilink_digest(self):
-        return hashlib.sha256(self.NEW_ILINK.encode()).hexdigest()
-
-    def test_hook_hash_mismatch_refuses_update(self):
-        wrong = "00" * 32
-        self.body["body"] = (
-            f"ilink.py sha256: {self._ilink_digest()}\n"
-            f"ilink-watch.sh sha256: {wrong}\n")
-        code, out = self._run()
-        self.assertEqual(code, 1)
-        self.assertIn("UPDATE_FAILED:verify:ilink-watch.sh:hash_mismatch",
-                      out)
-        with open(os.path.join(self.hook_dir, "ilink-watch.sh")) as f:
-            self.assertEqual(f.read(), self.OLD_SH)
-        with open(self.script) as f:
-            self.assertIn("1.2.0", f.read())
-
-    def test_hook_hash_match_installs(self):
-        digest = hashlib.sha256(self.NEW_SH.encode()).hexdigest()
-        self.body["body"] = (
-            f"ilink.py sha256: {self._ilink_digest()}\n"
-            f"ilink-watch.sh sha256: {digest}\n")
-        code, out = self._run()
-        self.assertEqual(code, 0, out)
-        with open(os.path.join(self.hook_dir, "ilink-watch.sh")) as f:
-            self.assertEqual(f.read(), self.NEW_SH)
-
-    def test_missing_hook_hash_only_warns(self):
-        # Releases cut before this check publish just the ilink.py
-        # hash; the update still goes through.
-        self.body["body"] = f"ilink.py sha256: {self._ilink_digest()}\n"
-        code, out = self._run()
-        self.assertEqual(code, 0, out)
-        with open(os.path.join(self.hook_dir, "ilink-watch.sh")) as f:
-            self.assertEqual(f.read(), self.NEW_SH)
 
 
 class SecretsTest(unittest.TestCase):
@@ -580,7 +434,7 @@ class SecretsTest(unittest.TestCase):
         finally:
             ilink.api = orig_api
         self.assertRegex(seen["client_id"],
-                         r"^muse-wechat-[0-9a-f]{32}$")
+                         r"^msg-relay-[0-9a-f]{32}$")
 
 
 class BindCorruptOwnerTest(unittest.TestCase):
@@ -686,7 +540,7 @@ class HealthPollSummaryTest(unittest.TestCase):
         line = ("[2026-12-15 10:00:00] COMMIT_FAILED: payload kept, "
                 "secret message text here")
         out = ilink._poll_log_summary(line)
-        self.assertEqual(out, "poll: last error COMMIT_FAILED at 2026-12-15 10:00:00")
+        self.assertEqual(out, "poll: last event COMMIT_FAILED at 2026-12-15 10:00:00")
         self.assertNotIn("secret", out)
 
     def test_health_never_prints_poll_log_text(self):
@@ -702,7 +556,7 @@ class HealthPollSummaryTest(unittest.TestCase):
             ilink.cmd_health(offline=True)
         out = buf.getvalue()
         self.assertNotIn("fake-secret-message-text", out)
-        self.assertIn("poll: last error POLL_ERROR at 2026-12-15 10:00:00",
+        self.assertIn("poll: last event POLL_ERROR at 2026-12-15 10:00:00",
                       out)
 
 
@@ -713,9 +567,8 @@ class HookUmaskTest(unittest.TestCase):
     ROOT = os.path.join(os.path.dirname(os.path.abspath(__file__)), "..")
 
     def test_scripts_set_umask_077_and_pass_bash_n(self):
-        for name in ("ilink-watch.sh", "ilink-warm-wait.sh",
-                     "ilink-keeper.sh"):
-            path = os.path.join(self.ROOT, "examples", "muse-hook", name)
+        for name in ("ilink-watch.sh", "ilink-warm-wait.sh"):
+            path = os.path.join(self.ROOT, "examples", "hook", name)
             with open(path) as f:
                 content = f.read()
             self.assertIn("umask 077", content, name)
@@ -729,7 +582,7 @@ class HookUmaskTest(unittest.TestCase):
         env.update({"ILINK_HOOK_STATE_DIR": state,
                     "ILINK_WARM_IDLE": "30", "ILINK_WARM_POLL": "1",
                     "ILINK_WARM_TOTAL": "1800"})
-        helper = os.path.join(self.ROOT, "examples", "muse-hook",
+        helper = os.path.join(self.ROOT, "examples", "hook",
                               "ilink-warm-wait.sh")
         proc = subprocess.Popen(["bash", helper], env=env,
                                 stdout=subprocess.PIPE, text=True)

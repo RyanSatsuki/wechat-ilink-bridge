@@ -274,14 +274,15 @@ class BindDriverLockTest(unittest.TestCase):
         self.assertIsNotNone(lock_f)
         lock_f.close()
 
-    def test_bind_refuses_when_daemon_holds_lock(self):
+    def test_bind_refuses_when_driver_holds_lock(self):
         lock_f = open(os.path.join(self.state_dir, "ilink-driver.lock"), "w")
         fcntl.flock(lock_f, fcntl.LOCK_EX | fcntl.LOCK_NB)
-        hb = os.path.join(self.state_dir, "ilink-daemon-heartbeat")
-        open(hb, "w").close()  # fresh heartbeat: the holder is the daemon
+        old_timeout = ilink.BIND_DRIVER_LOCK_TIMEOUT
+        ilink.BIND_DRIVER_LOCK_TIMEOUT = 0
         try:
             code, out = run_bind(wait_secs=5)
         finally:
+            ilink.BIND_DRIVER_LOCK_TIMEOUT = old_timeout
             lock_f.close()
         self.assertEqual(code, 5)
         self.assertIn("BIND_DRIVER_RUNNING", out)

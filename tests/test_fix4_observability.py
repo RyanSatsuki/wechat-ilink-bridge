@@ -37,7 +37,6 @@ STATE_DIR = tempfile.mkdtemp(prefix="ilink-test-fix4-state-")
 os.environ["ILINK_DATA_DIR"] = DATA_DIR
 os.environ["ILINK_HOOK_STATE_DIR"] = STATE_DIR
 import ilink  # noqa: E402
-import port_from_repo  # noqa: E402
 
 
 def _pin_paths():
@@ -47,8 +46,6 @@ def _pin_paths():
     ilink.SEEN_FILE = os.path.join(DATA_DIR, "seen_ids.json")
     ilink.SEND_LEDGER_FILE = os.path.join(DATA_DIR, "send_ledger.json")
     ilink.SEND_AUDIT_FILE = os.path.join(DATA_DIR, "send_audit.jsonl")
-    ilink.VERSION_NOTIFY_FILE = os.path.join(DATA_DIR, "version_notify.json")
-    ilink.VERSION_NOTIFY_LOCK_FILE = os.path.join(DATA_DIR, "version_notify.lock")
     ilink.UPDATE_OFFER_FILE = os.path.join(DATA_DIR, "update_offer.json")
     ilink.QUOTE_CACHE_FILE = os.path.join(DATA_DIR, "quote_cache.json")
     ilink.QUOTE_CACHE_LOCK_FILE = os.path.join(DATA_DIR, "quote_cache.lock")
@@ -149,7 +146,7 @@ class HealthFix4Test(Fix4TestBase):
 
     def test_ledger_missing_but_audit_exists_warns(self):
         # M-08: the ledger is gone but the audit survived — the
-        # dedupe history was lost (data dir recreated?).
+        # dedupe history lost (data dir recreated?).
         _write_session(bot_token="tok", login_at=int(time.time()) - 3600)
         with open(os.path.join(DATA_DIR, "send_audit.jsonl"), "w") as f:
             f.write('{"ts": 1, "direction": "proactive", "result": "ok"}\n')
@@ -157,7 +154,7 @@ class HealthFix4Test(Fix4TestBase):
             os.path.join(DATA_DIR, "send_ledger.json")))
         code, out = _run_health(offline=True)
         self.assertEqual(code, 1)
-        self.assertIn("dedupe history was lost", out)
+        self.assertIn("dedupe history lost", out)
         self.assertIn("verdict: WARNINGS", out)
 
     def test_ledger_missing_and_audit_missing_is_quiet(self):
@@ -165,7 +162,7 @@ class HealthFix4Test(Fix4TestBase):
         _write_session(bot_token="tok", login_at=int(time.time()) - 3600)
         code, out = _run_health(offline=True)
         self.assertEqual(code, 0)
-        self.assertNotIn("dedupe history was lost", out)
+        self.assertNotIn("dedupe history lost", out)
 
     def test_quarantined_corrupt_batch_is_bad(self):
         # M-22: a .corrupt-* pending file means a batch whose cursor
@@ -193,172 +190,8 @@ class HealthFix4Test(Fix4TestBase):
         self.assertEqual(code, 0)
         self.assertNotIn("quarantined corrupt batch", out)
 
-    def test_snapshot_updated_at_past_4096_bytes(self):
-        # L-16: updated_at after a >4096-byte preamble must still be
-        # found (the old code only read the first 4096 bytes).
-        from datetime import datetime, timezone
-        _write_session(bot_token="tok", login_at=int(time.time()) - 3600)
-        updated_at = datetime.fromtimestamp(
-            time.time() - 1800, tz=timezone.utc).isoformat()
-        preamble = "<!-- " + ("x" * 5000) + " -->\n"
-        with open(os.path.join(STATE_DIR, "shared-context.md"), "w") as f:
-            f.write(preamble + "version: 33\n"
-                    f"updated_at: {updated_at}\nttl_hours: 6\n")
-        code, out = _run_health(offline=True)
-        self.assertEqual(code, 0)
-        self.assertIn("snapshot: v33, 30m old", out)
-        self.assertNotIn("snapshot: unreadable", out)
 
 
-class VersionNotifyFix4Test(Fix4TestBase):
-    """M-23 (lock failure fails closed, save failure warns + non-zero),
-    M-24 (partial failure returns non-zero + names the failed owners),
-    M-26 (corrupt version_notify.json fails closed)."""
-
-    def setUp(self):
-        super().setUp()
-        _write_json(os.path.join(DATA_DIR, "contacts.json"),
-                    {"o1": {"context_token": "ctx"},
-                     "o2": {"context_token": "ctx"}})
-        self.rel = {"tag_name": "v9.9.9", "body": "notes",
-                    "html_url": "https://example.com/r/v9.9.9"}
-
-    def _run_notify(self, owners, codes):
-        _write_json(os.path.join(DATA_DIR, "version_notify.json"),
-                    {"subscribed": owners, "notified": {}})
-        sent = []
-        keys = {}
-
-        def _fake_proactive(owner, text, key=None):
-            sent.append(owner)
-            keys[owner] = key
-            return codes[owner]
-
-        with mock.patch.object(ilink, "cmd_proactive",
-                               side_effect=_fake_proactive):
-            buf = io.StringIO()
-            with contextlib.redirect_stdout(buf):
-                code = ilink._do_version_notify("v9.9.9", self.rel)
-        return code, buf.getvalue(), sent, keys
-
-    def test_partial_failure_returns_last_code_and_names_failed(self):
-        code, out, sent, keys = self._run_notify(["o1", "o2"],
-                                                 {"o1": 0, "o2": 1})
-        self.assertEqual(code, 1)
-        self.assertIn("VERSION_NOTIFY_PARTIAL:o2", out)
-        self.assertEqual(sent, ["o1", "o2"])
-        # The deterministic key (M-14, exactly-once module) is passed
-        # through; a crash between send and state save re-notifies
-        # with the same key instead of a fresh client_id.
-        self.assertEqual(keys["o1"], "version-notify:v9.9.9:o1")
-        with open(os.path.join(DATA_DIR, "version_notify.json")) as f:
-            state = json.load(f)
-        self.assertEqual(state["notified"], {"o1": "v9.9.9"})
-
-    def test_all_success_returns_zero_without_partial(self):
-        code, out, sent, keys = self._run_notify(["o1", "o2"],
-                                                 {"o1": 0, "o2": 0})
-        self.assertEqual(code, 0)
-        self.assertNotIn("VERSION_NOTIFY_PARTIAL", out)
-        self.assertEqual(keys["o2"], "version-notify:v9.9.9:o2")
-
-    def test_save_failure_returns_one(self):
-        # M-23: sends succeeded but the notified state could not be
-        # saved — the next run will re-notify, so this run must not
-        # report success. The stderr warning is the cron-visible bit.
-        _write_json(os.path.join(DATA_DIR, "version_notify.json"),
-                    {"subscribed": ["o1"], "notified": {}})
-        err = io.StringIO()
-        with mock.patch.object(ilink, "cmd_proactive", return_value=0), \
-                mock.patch.object(ilink, "_atomic_write",
-                                  side_effect=OSError("disk full")), \
-                contextlib.redirect_stderr(err):
-            buf = io.StringIO()
-            with contextlib.redirect_stdout(buf):
-                code = ilink._do_version_notify("v9.9.9", self.rel)
-        self.assertEqual(code, 1)
-        self.assertIn("version_notify save failed", err.getvalue())
-
-    def test_save_version_notify_returns_bool(self):
-        self.assertTrue(ilink._save_version_notify({"subscribed": []}))
-        with mock.patch.object(ilink, "_atomic_write",
-                               side_effect=OSError("disk full")):
-            err = io.StringIO()
-            with contextlib.redirect_stderr(err):
-                self.assertFalse(ilink._save_version_notify({}))
-            self.assertIn("version_notify save failed", err.getvalue())
-
-    def test_lock_timeout_returns_one_without_sending(self):
-        # M-23 + M-44: the lock is held elsewhere; a bounded wait
-        # times out and the run must NOT send unlocked.
-        ilink.LOCK_ACQUIRE_TIMEOUT = 0.2
-        holder = open(ilink.VERSION_NOTIFY_LOCK_FILE, "w")
-        fcntl.flock(holder, fcntl.LOCK_EX | fcntl.LOCK_NB)
-        try:
-            err = io.StringIO()
-            with mock.patch.object(
-                    ilink, "cmd_proactive",
-                    side_effect=AssertionError("must not send unlocked")), \
-                    contextlib.redirect_stderr(err):
-                code = ilink._version_notify_locked("v9.9.9", self.rel)
-            self.assertEqual(code, 1)
-            self.assertIn("LOCK_TIMEOUT:version-notify", err.getvalue())
-        finally:
-            holder.close()
-
-    def test_lock_open_failure_returns_one_without_sending(self):
-        orig = ilink.VERSION_NOTIFY_LOCK_FILE
-        ilink.VERSION_NOTIFY_LOCK_FILE = os.path.join(
-            DATA_DIR, "no-such-dir", "version_notify.lock")
-        try:
-            err = io.StringIO()
-            with mock.patch.object(
-                    ilink, "cmd_proactive",
-                    side_effect=AssertionError("must not send unlocked")), \
-                    contextlib.redirect_stderr(err):
-                code = ilink._version_notify_locked("v9.9.9", self.rel)
-            self.assertEqual(code, 1)
-            self.assertIn("VERSION_NOTIFY_FAILED:lock", err.getvalue())
-        finally:
-            ilink.VERSION_NOTIFY_LOCK_FILE = orig
-
-    def test_corrupt_file_fails_closed(self):
-        # M-26: a corrupt subscription file is an error, never "no
-        # subscribers".
-        with open(os.path.join(DATA_DIR, "version_notify.json"), "w") as f:
-            f.write("{not json")
-        with self.assertRaises(ilink.VersionNotifyCorrupt):
-            ilink._load_version_notify()
-        buf = io.StringIO()
-        with contextlib.redirect_stdout(buf):
-            code = ilink._do_version_notify("v9.9.9", self.rel)
-        self.assertEqual(code, 1)
-        self.assertIn("VERSION_NOTIFY_FAILED:corrupt", buf.getvalue())
-
-    def test_subscribe_and_unsubscribe_fail_on_corrupt_file(self):
-        with open(os.path.join(DATA_DIR, "version_notify.json"), "w") as f:
-            f.write("{not json")
-        buf = io.StringIO()
-        with contextlib.redirect_stdout(buf):
-            self.assertEqual(ilink.cmd_subscribe("o1"), 1)
-            self.assertEqual(ilink.cmd_unsubscribe("o1"), 1)
-        out = buf.getvalue()
-        self.assertIn("SUBSCRIBE_FAILED:corrupt", out)
-        self.assertIn("UNSUBSCRIBE_FAILED:corrupt", out)
-        self.assertNotIn("SUBSCRIBED:", out)
-        self.assertNotIn("UNSUBSCRIBED:", out)
-
-    def test_subscribe_save_failure_returns_one(self):
-        with mock.patch.object(ilink, "_atomic_write",
-                               side_effect=OSError("disk full")):
-            buf = io.StringIO()
-            err = io.StringIO()
-            with contextlib.redirect_stdout(buf), \
-                    contextlib.redirect_stderr(err):
-                code = ilink.cmd_subscribe("o1")
-            self.assertEqual(code, 1)
-            self.assertIn("SUBSCRIBE_FAILED:save", buf.getvalue())
-            self.assertNotIn("SUBSCRIBED:", buf.getvalue())
 
 
 class QrcodeFix4Test(Fix4TestBase):
@@ -561,70 +394,6 @@ class LockTimeoutFix4Test(Fix4TestBase):
                          "/tmp/fake.png")
 
 
-class ChatlogFix4Test(Fix4TestBase):
-    """L-03 (chatlog.md created 0600), L-14 (rotate via _atomic_write,
-    archives 0600, no tmp leftovers), L-22 (append trims past the
-    5000-line cap)."""
-
-    def _chatlog_path(self):
-        return os.path.join(DATA_DIR, "chatlog.md")
-
-    def _run_append(self, text):
-        buf = io.StringIO()
-        with contextlib.redirect_stdout(buf):
-            code = ilink.cmd_append_chatlog(text)
-        return code, buf.getvalue()
-
-    def test_append_creates_0600(self):
-        code, out = self._run_append("[2026-12-15 10:00] 用户：hi\n")
-        self.assertEqual(code, 0)
-        self.assertIn("APPEND_OK:1", out)
-        self.assertEqual(stat.S_IMODE(os.stat(self._chatlog_path()).st_mode),
-                         0o600)
-
-    def test_append_trims_past_cap(self):
-        seed = "".join("[2026-12-01 10:00] 用户：%04d\n" % i
-                       for i in range(ilink.CHATLOG_MAX_LINES - 1))
-        with open(self._chatlog_path(), "w") as f:
-            f.write(seed)
-        code, out = self._run_append(
-            "".join("[2026-12-15 10:00] 用户：new-%d\n" % i
-                    for i in range(5)))
-        self.assertEqual(code, 0)
-        with open(self._chatlog_path()) as f:
-            lines = f.readlines()
-        self.assertEqual(len(lines), ilink.CHATLOG_MAX_LINES)
-        self.assertIn("0004", lines[0])  # oldest 4 lines trimmed
-        self.assertNotIn("0000\n", "".join(lines[:10]))
-        self.assertIn("new-4", lines[-1])
-
-    def test_append_under_cap_does_not_trim(self):
-        code, _ = self._run_append("[2026-12-15 10:00] 用户：one\n")
-        self.assertEqual(code, 0)
-        with open(self._chatlog_path()) as f:
-            self.assertEqual(len(f.readlines()), 1)
-
-    def test_rotate_archives_0600_without_tmp_leftovers(self):
-        today = time.strftime("%Y-%m-%d", time.localtime())
-        with open(self._chatlog_path(), "w") as f:
-            f.write("[2000-01-05 10:00] 用户：old january\n")
-            f.write(f"[{today} 10:00] 用户：new\n")
-        buf = io.StringIO()
-        with contextlib.redirect_stdout(buf):
-            code = ilink.cmd_rotate_chatlog()
-        self.assertEqual(code, 0)
-        self.assertIn("ROTATE_OK", buf.getvalue())
-        archive = os.path.join(DATA_DIR, "chatlog-2000-01.md")
-        self.assertEqual(stat.S_IMODE(os.stat(archive).st_mode), 0o600)
-        self.assertEqual(stat.S_IMODE(os.stat(self._chatlog_path()).st_mode),
-                         0o600)
-        leftovers = [n for n in os.listdir(DATA_DIR)
-                     if ".tmp-rotate" in n]
-        self.assertEqual(leftovers, [])
-        with open(archive) as f:
-            self.assertIn("old january", f.read())
-        with open(self._chatlog_path()) as f:
-            self.assertIn("new", f.read())
 
 
 class CliFix4Test(Fix4TestBase):
@@ -680,165 +449,8 @@ class CliFix4Test(Fix4TestBase):
         self.assertNotIn("iLink WeChat bot client", err)
 
 
-class PortScriptFix4Test(unittest.TestCase):
-    """M-42: port_from_repo.py lives in the repo, takes the target
-    dir as a parameter, covers ilink.py only, and prunes old backups
-    (L-32: keep the newest 10)."""
-
-    REPO_ROOT = os.path.join(os.path.dirname(os.path.abspath(__file__)),
-                             "..")
-
-    def _make_target(self):
-        target = tempfile.mkdtemp(prefix="ilink-test-port-target-")
-        shutil.copy2(os.path.join(self.REPO_ROOT, "ilink.py"),
-                     os.path.join(target, "ilink.py"))
-        return target
-
-    def test_normalized_blanking_matches_both_sides(self):
-        with open(os.path.join(self.REPO_ROOT, "ilink.py")) as f:
-            repo_text = f.read()
-        target = self._make_target()
-        prod_line = port_from_repo._prod_bridge_line(target)
-        prod_comment = port_from_repo._prod_bridge_comment()
-        ported = repo_text.replace(port_from_repo.REPO_BRIDGE_BLOCK,
-                                   prod_line)
-        ported = ported.replace(port_from_repo.REPO_BRIDGE_COMMENT,
-                                prod_comment)
-        self.assertEqual(
-            port_from_repo._normalized(repo_text, prod_line, prod_comment),
-            port_from_repo._normalized(ported, prod_line, prod_comment))
-
-    def test_prune_backups_keeps_newest_10(self):
-        target = tempfile.mkdtemp(prefix="ilink-test-port-prune-")
-        prod = os.path.join(target, "ilink.py")
-        with open(prod, "w") as f:
-            f.write("# fake\n")
-        now = time.time()
-        for i in range(12):
-            bak = prod + f".bak-2026010{i % 10}-000{i}-port"
-            with open(bak, "w") as f:
-                f.write("# old\n")
-            os.utime(bak, (now - (12 - i) * 60, now - (12 - i) * 60))
-        pruned = port_from_repo._prune_backups(prod)
-        self.assertEqual(pruned, 2)
-        remaining = sorted(n for n in os.listdir(target)
-                           if n.startswith("ilink.py.bak-"))
-        self.assertEqual(len(remaining), 10)
-        self.assertNotIn("ilink.py.bak-20260100-0000-port", remaining)
-        self.assertNotIn("ilink.py.bak-20260101-0001-port", remaining)
-
-    def test_prune_backups_fewer_than_keep_is_noop(self):
-        target = tempfile.mkdtemp(prefix="ilink-test-port-prune2-")
-        prod = os.path.join(target, "ilink.py")
-        with open(prod, "w") as f:
-            f.write("# fake\n")
-        with open(prod + ".bak-20260101-0000-port", "w") as f:
-            f.write("# old\n")
-        self.assertEqual(port_from_repo._prune_backups(prod), 0)
-        self.assertTrue(os.path.exists(prod + ".bak-20260101-0000-port"))
-
-    def _run_port(self, target, health_rc=0, health_out="verdict: OK\n"):
-        fake = subprocess.CompletedProcess(args=[], returncode=health_rc,
-                                           stdout=health_out, stderr="")
-        with mock.patch.object(port_from_repo.subprocess, "run",
-                               return_value=fake):
-            buf = io.StringIO()
-            with contextlib.redirect_stdout(buf):
-                code = port_from_repo.port(target)
-        return code, buf.getvalue()
-
-    def test_port_success_patches_bridge(self):
-        target = self._make_target()
-        code, out = self._run_port(target)
-        self.assertEqual(code, 0)
-        self.assertIn("port OK", out)
-        with open(os.path.join(target, "ilink.py")) as f:
-            content = f.read()
-        self.assertIn(
-            f'BRIDGE = os.path.expanduser("{os.path.abspath(target)}")',
-            content)
-        self.assertIn("ILINK_DATA_DIR does NOT apply here", content)
-        self.assertNotIn("os.path.join(os.path.dirname(os.path.abspath"
-                         "(__file__)), \"data\")", content)
-        backups = [n for n in os.listdir(target)
-                   if n.startswith("ilink.py.bak-")]
-        self.assertEqual(len(backups), 1)
-
-    def test_port_health_gate_failure_restores_backup(self):
-        target = self._make_target()
-        with open(os.path.join(target, "ilink.py")) as f:
-            original = f.read()
-        code, out = self._run_port(target, health_rc=1,
-                                   health_out="verdict: BAD\n")
-        self.assertEqual(code, 1)
-        self.assertIn("health gate FAILED", out)
-        with open(os.path.join(target, "ilink.py")) as f:
-            self.assertEqual(f.read(), original)
-
-    def test_port_scope_is_ilink_py_only(self):
-        # The docstring states the scope so a later reader does not
-        # assume hook scripts ride along (they update via update-to).
-        self.assertIn("ilink.py ONLY", port_from_repo.__doc__)
-        self.assertIn("update-to", port_from_repo.__doc__)
 
 
-class HookScriptsFix4Test(unittest.TestCase):
-    """M-43: ilink-dispatch.sh + ilink-pending-watchdog.sh live in
-    examples/muse-hook/; dispatch refuses to run unlocked when flock
-    is unavailable (fix3 item 2 boundary gap)."""
-
-    HOOK_DIR = os.path.join(os.path.dirname(os.path.abspath(__file__)),
-                            "..", "examples", "muse-hook")
-
-    def test_both_scripts_pass_bash_syntax_check(self):
-        for name in ("ilink-dispatch.sh", "ilink-pending-watchdog.sh"):
-            with self.subTest(script=name):
-                rc = subprocess.run(
-                    ["bash", "-n", os.path.join(self.HOOK_DIR, name)],
-                    capture_output=True, text=True)
-                self.assertEqual(rc.returncode, 0, rc.stderr)
-
-    def test_dispatch_refuses_without_flock(self):
-        # A PATH with date/mkdir/jq/bash but no flock: the script
-        # must exit 1 saying so, not silently run unlocked.
-        bindir = tempfile.mkdtemp(prefix="ilink-test-noflock-bin-")
-        for tool in ("bash", "date", "mkdir", "jq"):
-            src = shutil.which(tool)
-            if src:
-                os.symlink(src, os.path.join(bindir, tool))
-        state = tempfile.mkdtemp(prefix="ilink-test-noflock-state-")
-        env = dict(os.environ)
-        env["PATH"] = bindir
-        env["ILINK_HOOK_STATE_DIR"] = state
-        env["ILINK_DISPATCH_STATE_FILE"] = os.path.join(
-            state, "ilink-dispatch-state.json")
-        env["ILINK_DISPATCH_KEEPER_CMD"] = "true"
-        env["ILINK_DISPATCH_PENDING_WATCHDOG_CMD"] = "true"
-        env["ILINK_DISPATCH_ILINK_PY"] = "true"
-        proc = subprocess.run(
-            ["/bin/bash", os.path.join(self.HOOK_DIR, "ilink-dispatch.sh")],
-            capture_output=True, text=True, env=env, timeout=30)
-        self.assertEqual(proc.returncode, 1)
-        self.assertIn("flock", proc.stdout + proc.stderr)
-        self.assertIn("refusing to run unlocked", proc.stdout + proc.stderr)
-
-    def test_dispatch_defaults_are_repo_relative(self):
-        # Repo copies must not hardcode the production deploy paths
-        # (~/hooks/scripts, ~/workspace/wechat-bridge/ilink.py):
-        # sibling scripts resolve from the script's own directory and
-        # ilink.py via $ILINK_CLIENT / $BRIDGE, like ilink-watch.sh.
-        with open(os.path.join(self.HOOK_DIR, "ilink-dispatch.sh")) as f:
-            text = f.read()
-        self.assertNotIn("$HOME/hooks/scripts/ilink-keeper.sh", text)
-        self.assertNotIn("$HOME/workspace/wechat-bridge/ilink.py", text)
-        self.assertIn("ILINK_CLIENT", text)
-
-    def test_watchdog_defaults_stay_parameterized(self):
-        with open(os.path.join(
-                self.HOOK_DIR, "ilink-pending-watchdog.sh")) as f:
-            text = f.read()
-        self.assertIn("ILINK_HOOK_STATE_DIR", text)
-        self.assertIn("PENDING_WATCHDOG_THRESHOLD", text)
 
 
 if __name__ == "__main__":

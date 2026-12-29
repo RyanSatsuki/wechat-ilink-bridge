@@ -1,0 +1,82 @@
+# msg-relay 配置文件示例
+#
+# 使用方式：
+#   1. 如需自定义配置，复制本文件为 relay.conf（或通过环境变量 ILINK_CONFIG 指定路径）。
+#   2. 不创建配置文件时，程序自动采用下方全部安全默认值，无需修改即可安全运行。
+#   3. 请勿将包含个人账号 ID 或本地路径的 relay.conf 提交到版本库（已加入 .gitignore）。
+
+[identity]
+# 中性应用名称（用于日志与健康检查输出，不含外部项目/品牌字样）
+app_name = msg-relay
+
+# 出站消息 client_id 前缀（仅允许字母、数字、下划线与连字符，实际格式：<prefix>-<32位随机十六进制>）
+client_id_prefix = msg-relay
+
+# Owner 绑定成功后发送的中性欢迎语（每行对应一条独立气泡）
+welcome_messages =
+    已完成账号绑定，当前账号已设为 Owner。
+    仅白名单内账号的消息会被接收并转发，新增白名单需修改本地配置。
+
+[paths]
+# 数据目录（存放 session.json、owner.json、日志等；创建时权限强制设为 0700）
+# 环境变量 ILINK_DATA_DIR 优先级高于此处配置；留空时默认使用项目目录下的 ./data
+# data_dir = ./data
+
+# Hook 状态目录（存放待转发队列、锁与心跳文件；创建时权限强制设为 0700）
+# 环境变量 ILINK_HOOK_STATE_DIR 优先级高于此处配置；留空时默认使用 ~/hooks/state
+# hook_state_dir = ~/hooks/state
+
+[security]
+# Owner 首次绑定窗口时长（秒），默认 600（10 分钟）
+bind_window_seconds = 600
+
+# 陌生人消息默认拒绝：true 时不入队、不下载媒体、不回复
+reject_strangers = true
+
+# 出站发送同样校验白名单：true 时 send / proactive 拒绝向非白名单账号发消息
+enforce_outbound_allowlist = true
+
+# 额外本地白名单账号 ID（逗号分隔；仅限修改本地配置添加，不能通过微信消息添加）
+extra_allowed_user_ids =
+
+# 凭证与状态文件默认权限（八进制，默认 0600，仅属主可读写）
+file_mode = 0600
+
+# 数据目录与状态目录默认权限（八进制，默认 0700，仅属主可访问）
+dir_mode = 0700
+
+[forwarding]
+# 纯文本转发模式：true 时仅转发文本消息；图片、文件、语音、视频直接忽略并仅记录类型日志
+text_only = true
+
+# 引用上下文缓存开关：默认 false（不在磁盘持久化历史消息正文）
+quote_cache_enabled = false
+
+[media]
+# 是否允许下载媒体文件：默认 false（不下载任何媒体）
+download_enabled = false
+
+# 媒体文件自动清理保留期限（小时）：默认 24，上限不超过 24 小时
+retention_hours = 24
+
+# 媒体目录总容量上限（MB），超出后按最旧文件优先清理
+max_total_mb = 100
+
+[logging]
+# 是否在日志中记录消息正文：默认 false（只记录时间、类型、成败，绝不记录消息正文）
+log_message_body = false
+
+# 日志自动清理保留天数：默认 7，上限不超过 7 天
+retention_days = 7
+
+# 单个日志文件轮转大小阈值（字节，默认 1048576 = 1 MiB）
+max_bytes = 1048576
+
+# 轮转历史日志文件最大保留份数
+max_backups = 7
+
+[features]
+# 以下功能已在本精简版中永久移除/关闭，且不可通过微信消息重新开启
+enable_self_update = false
+enable_release_reminders = false
+enable_memory_merge = false

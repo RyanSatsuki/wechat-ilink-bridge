@@ -58,7 +58,6 @@ STATE_DIR = tempfile.mkdtemp(prefix="ilink-test-review29-state-")
 os.environ["ILINK_DATA_DIR"] = DATA_DIR
 os.environ["ILINK_HOOK_STATE_DIR"] = STATE_DIR
 import ilink  # noqa: E402
-import daemon  # noqa: E402
 
 
 def _pin_paths():
@@ -70,8 +69,6 @@ def _pin_paths():
     ilink.SEND_AUDIT_FILE = os.path.join(DATA_DIR, "send_audit.jsonl")
     ilink.QUOTE_CACHE_FILE = os.path.join(DATA_DIR, "quote_cache.json")
     ilink.MEDIA_DIR = os.path.join(DATA_DIR, "media")
-    ilink.VERSION_NOTIFY_FILE = os.path.join(DATA_DIR, "version_notify.json")
-    ilink.VERSION_NOTIFY_LOCK_FILE = os.path.join(DATA_DIR, "version_notify.lock")
     ilink.UPDATE_OFFER_FILE = os.path.join(DATA_DIR, "update_offer.json")
     os.environ["ILINK_HOOK_STATE_DIR"] = STATE_DIR
 
@@ -81,6 +78,11 @@ _pin_paths()
 
 class Review29Test(unittest.TestCase):
     def setUp(self):
+        ilink.CONFIG["enforce_outbound_allowlist"] = False
+        ilink.CONFIG["media_download_enabled"] = True
+        ilink.CONFIG["text_only"] = False
+        ilink.CONFIG["quote_cache_enabled"] = True
+        self.addCleanup(ilink.reload_config, None)
         _pin_paths()
         for base in (DATA_DIR, STATE_DIR):
             for name in os.listdir(base):
@@ -160,15 +162,6 @@ class PollReviewTest(Review29Test):
             m["context_token"] = ctx
         return m
 
-    def test_unknown_item_type_surfaces_not_dropped(self):
-        payload = {"msgs": [self._msg("u1", [{"type": 99,
-                                              "mystery_item": {}}])],
-                   "get_updates_buf": "BUF"}
-        out, _ = self._poll(payload, {}, ["u1"])
-        self.assertEqual(len(out["msgs"]), 1)
-        self.assertEqual(out["msgs"][0]["text"], "[未知消息类型 99]")
-        # The id still flows into the commit block (cursor advances).
-        self.assertEqual(out["commit"]["ids"], ["1001"])
 
     def test_contacts_merge_keeps_typing_ticket(self):
         contacts = {"u1": {"context_token": "old-ctx",
@@ -294,49 +287,6 @@ class KeyedProactiveConcurrencyTest(Review29Test):
         self.assertEqual(len(sends), 1)
 
 
-class VersionNotifyConcurrencyTest(Review29Test):
-    def test_concurrent_runs_send_each_owner_once(self):
-        with open(ilink.VERSION_NOTIFY_FILE, "w") as f:
-            json.dump({"subscribed": ["owner-1"], "notified": {}}, f)
-        with open(ilink.CONTACTS_FILE, "w") as f:
-            json.dump({"owner-1": {"context_token": "ctx"}}, f)
-        sends = []
-
-        def fake_proactive(owner, text, key=None):
-            # _do_version_notify now passes a deterministic key
-            # (round 4, M-14); accept it here.
-            time.sleep(0.2)  # force overlap if the lock were missing
-            sends.append(owner)
-            return 0
-
-        with mock.patch.object(ilink, "cmd_proactive",
-                               side_effect=fake_proactive):
-            results = []
-
-            def run():
-                with contextlib.redirect_stdout(io.StringIO()):
-                    results.append(ilink._version_notify_locked(
-                        "v9.9.9", {"body": "notes",
-                                   "html_url": "https://example.invalid/r"}))
-            threads = [threading.Thread(target=run) for _ in range(2)]
-            for t in threads:
-                t.start()
-            for t in threads:
-                t.join()
-        self.assertEqual(sorted(results), [0, 0])
-        self.assertEqual(sends, ["owner-1"])
-        with open(ilink.VERSION_NOTIFY_FILE) as f:
-            state = json.load(f)
-        self.assertEqual(state["notified"], {"owner-1": "v9.9.9"})
-
-    def test_no_subscribers_is_quiet_success(self):
-        with open(ilink.VERSION_NOTIFY_FILE, "w") as f:
-            json.dump({"subscribed": [], "notified": {}}, f)
-        buf = io.StringIO()
-        with contextlib.redirect_stdout(buf):
-            code = ilink._do_version_notify("v9.9.9", {"body": ""})
-        self.assertEqual(code, 0)
-        self.assertIn("NO_SUBSCRIBERS", buf.getvalue())
 
 
 class CliIntArgsTest(Review29Test):
@@ -356,69 +306,6 @@ class CliIntArgsTest(Review29Test):
             self.assertIn("usage:", err, argv)
 
 
-class UpdateToReviewTest(Review29Test):
-    NEW_ILINK = 'VERSION = "1.3.0"\nprint("new")\n'
-
-    def setUp(self):
-        super().setUp()
-        self._old_version = ilink.VERSION
-        ilink.VERSION = "1.2.0"
-        self.addCleanup(setattr, ilink, "VERSION", self._old_version)
-        self.script = os.path.join(DATA_DIR, "ilink.py")
-        with open(self.script, "w") as f:
-            f.write('VERSION = "1.2.0"\nprint("old")\n')
-
-    def _run_update(self, notes_body, compare_files, agents_content):
-        def fake_json(url):
-            if "compare" in url:
-                return {"files": [{"filename": fn} for fn in compare_files]}
-            if "/releases/tags/" in url:
-                return {"body": notes_body}
-            raise AssertionError(f"unexpected json url: {url}")
-
-        def fake_text(url):
-            if url.endswith("/ilink.py"):
-                return self.NEW_ILINK
-            if url.endswith("/AGENTS.md"):
-                return agents_content
-            raise AssertionError(f"unexpected text url: {url}")
-
-        with mock.patch.object(ilink, "_github_get_json",
-                               side_effect=fake_json), \
-                mock.patch.object(ilink, "_github_get_text",
-                                  side_effect=fake_text):
-            buf = io.StringIO()
-            with contextlib.redirect_stdout(buf):
-                code = ilink.cmd_update_to("v1.3.0", script_path=self.script)
-        return code, buf.getvalue()
-
-    def test_hash_mismatch_refuses_and_replaces_nothing(self):
-        code, out = self._run_update(
-            "ilink.py sha256: " + "0" * 64, ["ilink.py"], None)
-        self.assertEqual(code, 1)
-        self.assertIn("UPDATE_FAILED:verify:hash_mismatch", out)
-        with open(self.script) as f:
-            self.assertIn('VERSION = "1.2.0"', f.read())
-
-    def test_hash_match_installs(self):
-        digest = hashlib.sha256(self.NEW_ILINK.encode()).hexdigest()
-        code, out = self._run_update(
-            f"ilink.py sha256: {digest}", ["ilink.py"], None)
-        self.assertEqual(code, 0, out)
-        with open(self.script) as f:
-            self.assertIn('VERSION = "1.3.0"', f.read())
-
-    def test_agents_download_failure_warns_but_updates(self):
-        # The release notes must carry a valid hash (mandatory since
-        # round 3); the agents file itself still fails to download.
-        digest = hashlib.sha256(self.NEW_ILINK.encode()).hexdigest()
-        code, out = self._run_update(
-            f"ilink.py sha256: {digest}", ["ilink.py", "AGENTS.md"], None)
-        self.assertEqual(code, 0, out)
-        self.assertIn("CONTRACT:AGENTS.md:download-failed", out)
-        self.assertFalse(os.path.exists(os.path.join(DATA_DIR, "AGENTS.md.new")))
-        with open(self.script) as f:
-            self.assertIn('VERSION = "1.3.0"', f.read())
 
 
 class MediaCapTest(Review29Test):
@@ -510,51 +397,10 @@ class HealthTailTest(Review29Test):
             code = ilink.cmd_health(offline=True)
         self.assertEqual(code, 0)
         self.assertNotIn("POLL_LAST_LINE_MARKER", buf.getvalue())
-        self.assertIn("poll: last error POLL_ERROR at 2026-12-15 10:00:00",
+        self.assertIn("poll: last event POLL_ERROR at 2026-12-15 10:00:00",
                       buf.getvalue())
 
 
-class DaemonBackoffTest(Review29Test):
-    def test_handle_failures_back_off_alert_once_never_commit(self):
-        delays = []
-
-        def fake_sleep(d):
-            delays.append(d)
-            if len(delays) >= 6:
-                raise KeyboardInterrupt
-
-        commits = []
-        try:
-            with mock.patch.object(daemon, "poll_once",
-                                   return_value=("ok", [{"message_id": 1}],
-                                                 {"cursor": "C", "ids": ["1"]})), \
-                    mock.patch.object(daemon, "collect_burst",
-                                      side_effect=lambda m, c: (m, c)), \
-                    mock.patch.object(daemon, "handle_burst",
-                                      side_effect=RuntimeError("boom")), \
-                    mock.patch.object(daemon, "commit_batch",
-                                      side_effect=lambda c: commits.append(c)), \
-                    mock.patch.object(daemon.time, "sleep",
-                                      side_effect=fake_sleep), \
-                    mock.patch.object(sys, "argv", ["daemon.py"]):
-                out, err = io.StringIO(), io.StringIO()
-                with contextlib.redirect_stdout(out), \
-                        contextlib.redirect_stderr(err):
-                    with self.assertRaises(KeyboardInterrupt):
-                        daemon.main()
-        finally:
-            # L-29: daemon.main() keeps the driver lock in the
-            # module-global _driver_lock for its lifetime; the test
-            # stops it with KeyboardInterrupt, so close the handle
-            # here or the suite leaks an unclosed
-            # ilink-driver.lock (ResourceWarning at GC).
-            lock = getattr(daemon, "_driver_lock", None)
-            if lock is not None:
-                lock.close()
-                daemon._driver_lock = None
-        self.assertEqual(delays, [2, 4, 8, 16, 32, 60])
-        self.assertEqual(out.getvalue().count("HANDLE_FAILING"), 1)
-        self.assertEqual(commits, [])
 
 
 class TypingNoTicketTest(Review29Test):

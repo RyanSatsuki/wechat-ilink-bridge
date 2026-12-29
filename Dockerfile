@@ -1,19 +1,20 @@
-# wechat-ilink-muse-bridge — standalone daemon in a container.
-# The session (login credential!) lives in the /data volume; never bake
-# it into the image. First run: do the QR login once (see README),
-# then start the daemon.
+# msg-relay — slim, secure-by-default WeChat iLink text forwarder.
+# Credentials (session.json, owner.json) live in /data and are NEVER baked into the image.
 FROM python:3.12-slim
+
+RUN apt-get update && apt-get install -y --no-install-recommends jq && rm -rf /var/lib/apt/lists/*
 
 WORKDIR /app
 
 COPY requirements.txt ./
 RUN pip install --no-cache-dir -r requirements.txt
 
-COPY ilink.py daemon.py ./
+COPY ilink.py relay_config.py relay.conf.example ./
+COPY examples/hook/ ./examples/hook/
+COPY scripts/uninstall.sh ./scripts/uninstall.sh
 
 ENV ILINK_DATA_DIR=/data
-VOLUME ["/data"]
+ENV ILINK_HOOK_STATE_DIR=/state
+VOLUME ["/data", "/state"]
 
-# Default: echo demo. Override `command:` in compose (or `docker run ...
-# python3 daemon.py --llm`) for the LLM example handler.
-CMD ["python3", "daemon.py", "--echo"]
+CMD ["python3", "ilink.py", "health", "--offline"]

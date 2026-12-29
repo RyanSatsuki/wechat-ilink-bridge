@@ -96,7 +96,16 @@ class PreflightTests(unittest.TestCase):
             rc, out = self._run()
         self.assertEqual(rc, 1)
         self.assertIn("data dir", out)
-        self.assertIn("media dir", out)
+        # When media download is enabled, media dir is checked too
+        ilink.CONFIG["media_download_enabled"] = True
+        try:
+            with mock.patch("urllib.request.urlopen",
+                             return_value=object()):
+                rc2, out2 = self._run()
+        finally:
+            ilink.CONFIG["media_download_enabled"] = False
+        self.assertEqual(rc2, 1)
+        self.assertIn("media dir", out2)
 
 
 if __name__ == "__main__":

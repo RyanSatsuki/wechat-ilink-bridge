@@ -38,6 +38,8 @@ import ilink  # noqa: E402
 
 
 def _pin_paths():
+    ilink.CONFIG["enforce_outbound_allowlist"] = False
+    ilink.CONFIG["text_only"] = False
     ilink.BRIDGE = DATA_DIR
     ilink.SESSION_FILE = os.path.join(DATA_DIR, "session.json")
     ilink.CONTACTS_FILE = os.path.join(DATA_DIR, "contacts.json")
@@ -110,6 +112,7 @@ class ClassifyNonDictTest(unittest.TestCase):
 
     def setUp(self):
         _pin_paths()
+        self.addCleanup(ilink.reload_config, None)
 
     def test_classify_non_dict_is_app_error(self):
         for data in ([], "ok", 42, None, True):
@@ -141,6 +144,7 @@ class UnknownStateTest(unittest.TestCase):
 
     def setUp(self):
         _pin_paths()
+        self.addCleanup(ilink.reload_config, None)
 
     def test_expired_intent_reuses_client_id_as_unknown(self):
         now = int(time.time())
@@ -186,7 +190,7 @@ class UnknownStateTest(unittest.TestCase):
                                                     "at": int(time.time()),
                                                     "status": "intent"}})
         client_id, already = ilink._resolve_send_intent("k")
-        self.assertTrue(client_id.startswith("muse-wechat-"))
+        self.assertTrue(client_id.startswith("msg-relay-"))
         self.assertFalse(already)
         # The other key's pending intent survives this key's send.
         self.assertIn("other", _ledger())
@@ -217,6 +221,7 @@ class KeyBindingTest(unittest.TestCase):
 
     def setUp(self):
         _pin_paths()
+        self.addCleanup(ilink.reload_config, None)
 
     def _send(self, to, text, key):
         api = mock.Mock(return_value={"code": 0, "message_id": "mid-1"})
@@ -285,6 +290,7 @@ class ProactiveRetMinus2Test(unittest.TestCase):
 
     def setUp(self):
         _pin_paths()
+        self.addCleanup(ilink.reload_config, None)
 
     def test_ret_minus_2_with_message_id_no_retry(self):
         calls = {"n": 0}
@@ -338,6 +344,7 @@ class ShortCriticalSectionTest(unittest.TestCase):
 
     def setUp(self):
         _pin_paths()
+        self.addCleanup(ilink.reload_config, None)
 
     def test_concurrent_same_key_threads_call_api_once(self):
         calls = []
@@ -453,6 +460,7 @@ class MediaRetryTest(unittest.TestCase):
 
     def setUp(self):
         _pin_paths()
+        self.addCleanup(ilink.reload_config, None)
         self.path = os.path.join(DATA_DIR, "pic.jpg")
         with open(self.path, "wb") as f:
             # JPEG SOI magic: fix4-media's send-image magic check
@@ -545,6 +553,7 @@ class DeliveryPendingLockTest(unittest.TestCase):
 
     def setUp(self):
         _pin_paths()
+        self.addCleanup(ilink.reload_config, None)
 
     def test_bad_at_treated_as_expired_not_crash(self):
         now = int(time.time())
@@ -592,6 +601,7 @@ class LedgerCorruptBitTest(unittest.TestCase):
 
     def setUp(self):
         _pin_paths()
+        self.addCleanup(ilink.reload_config, None)
 
     def test_health_sets_and_clears_corrupt_bit(self):
         with open(ilink.SEND_LEDGER_FILE, "w") as f:
@@ -620,28 +630,14 @@ class LedgerCorruptBitTest(unittest.TestCase):
 
 
 class VersionNotifyAndWelcomeTest(unittest.TestCase):
-    """M-14: version notices use a deterministic key; welcome bubbles
-    are recorded in the ledger."""
+    """M-14: welcome bubbles are recorded in the ledger."""
 
     def setUp(self):
         _pin_paths()
+        self.addCleanup(ilink.reload_config, None)
 
-    def test_version_notify_uses_deterministic_key(self):
-        seen = {}
-
-        def fake_proactive(owner, text, key=None):
-            seen["key"] = key
-            return 0
-
-        with open(ilink.VERSION_NOTIFY_FILE, "w") as f:
-            json.dump({"subscribed": ["owner-1"], "notified": {}}, f)
-        with mock.patch.object(ilink, "cmd_proactive",
-                               side_effect=fake_proactive):
-            code = ilink._do_version_notify(
-                "v9.9.9", {"body": "notes",
-                           "html_url": "https://example.invalid/r"})
-        self.assertEqual(code, 0)
-        self.assertEqual(seen["key"], "version-notify:v9.9.9:owner-1")
+    def tearDown(self):
+        ilink.reload_config(None)
 
     def test_welcome_bubbles_recorded_in_ledger(self):
         state_path = os.path.join(DATA_DIR, "bind_state.json")
@@ -684,6 +680,7 @@ class AuditAndTokenStaleTest(unittest.TestCase):
 
     def setUp(self):
         _pin_paths()
+        self.addCleanup(ilink.reload_config, None)
 
     def test_audit_file_created_0600(self):
         ilink._audit_send("send", "u1", "c1", "ok")

@@ -96,10 +96,8 @@ class StatsTests(unittest.TestCase):
             json.dump({"msgs": [{}, {}]}, f)
         rc, out = self._run()
         self.assertEqual(rc, 0)
-        self.assertIn("STATS chatlog today: 1 user / 1 bot lines", out)
         self.assertIn("STATS sends today: 2 ok / 1 failed", out)
         self.assertIn("STATS ledger: 2 entries", out)
-        self.assertIn("STATS quote cache: 2 entries, 1 svr mappings", out)
         self.assertIn("STATS media: 2 file(s)", out)
         self.assertIn("STATS session: logged in", out)
         self.assertIn("STATS queue: 2 pending", out)
@@ -114,11 +112,9 @@ class StatsTests(unittest.TestCase):
     def test_missing_everything_is_zeros(self):
         rc, out = self._run()
         self.assertEqual(rc, 0)
-        self.assertIn("STATS chatlog today: 0 user / 0 bot lines", out)
         self.assertIn("STATS sends today: 0 ok / 0 failed", out)
         self.assertIn("STATS ledger: 0 entries", out)
-        self.assertIn("STATS quote cache: 0 entries, 0 svr mappings", out)
-        self.assertIn("STATS media: no dir yet", out)
+        self.assertIn("STATS media: disabled/none", out)
         self.assertIn("STATS session: none", out)
         self.assertIn("STATS queue: 0 pending", out)
 

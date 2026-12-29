@@ -122,6 +122,8 @@ class DownloadTooLargeTest(unittest.TestCase):
             calls.append((url, start, limit))
             raise ilink._MediaTooLarge("1>0")
 
+        ilink.CONFIG["media_download_enabled"] = True
+        self.addCleanup(ilink.reload_config, None)
         orig = ilink._http_get_range
         ilink._http_get_range = boom
         try:

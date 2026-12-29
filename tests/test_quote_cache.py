@@ -94,6 +94,11 @@ def write_json(name, data):
 
 class QuoteCacheTest(unittest.TestCase):
     def setUp(self):
+        ilink.CONFIG["quote_cache_enabled"] = True
+        ilink.CONFIG["text_only"] = False
+        ilink.CONFIG["media_download_enabled"] = True
+        ilink.CONFIG["enforce_outbound_allowlist"] = False
+        self.addCleanup(ilink.reload_config, None)
         ilink.BRIDGE = DATA_DIR
         ilink.SESSION_FILE = os.path.join(DATA_DIR, "session.json")
         ilink.CONTACTS_FILE = os.path.join(DATA_DIR, "contacts.json")

@@ -1,12 +1,49 @@
-# data/ 里是登录凭证和聊天数据，绝对不要提交
+# Runtime data, credentials, allowlist, state, media, and logs — NEVER commit
 data/
-session.json
-contacts.json
-chatlog.md
+state/
 media/
-*.log
-rescan_notified
+logs/
 
+# Local runtime config (keep relay.conf.example tracked)
+relay.conf
+config.json
+
+# Credentials & runtime state files
+session.json
+owner.json
+contacts.json
+unknown_senders.json
+bind_state.json
+seen_ids.json
+token_stale.json
+send_ledger.json
+send_audit.jsonl
+delivery_pending.json
+ledger_corrupt.json
+quote_cache.json
+alert-state.json
+rescan_notified
+qrcode.*
+
+# Hook queue, lock, and heartbeat files
+ilink-pending.json*
+ilink-processing.json*
+ilink-commit-pending.json*
+ilink-warm.json
+ilink-heartbeat
+ilink-watchdog-state.json
+ilink-watchdog-off
+*.lock
+
+# Logs & archives
+*.log
+*.log.*
+*.jsonl
+*.jsonl.*
+chatlog*.md
+
+# Python / virtualenv
 __pycache__/
 *.pyc
 .venv/
+.pytest_cache/

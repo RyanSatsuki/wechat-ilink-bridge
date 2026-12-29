@@ -152,8 +152,8 @@ class MediaDownloadTest(unittest.TestCase):
         cls.aes_key_b64 = base64.b64encode(cls.key.hex().encode("ascii")).decode("ascii")
 
     def setUp(self):
-        # download_media_item sleeps between retries (2s, 4s, ...); skip
-        # the waiting in tests.
+        ilink.CONFIG["media_download_enabled"] = True
+        self.addCleanup(ilink.reload_config, None)
         patcher = mock.patch.object(ilink.time, "sleep", lambda *_a: None)
         patcher.start()
         self.addCleanup(patcher.stop)
