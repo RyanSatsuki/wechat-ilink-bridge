@@ -454,7 +454,7 @@ def llm_reply(user, text):
         reply = data["choices"][0]["message"]["content"].strip()
     except Exception as e:  # network error, bad key, unexpected payload...
         print(f"[llm] request failed: {e}", flush=True)
-        return "（LLM 调用失败，看一下 daemon 的日志）"
+        return "抱歉，暂时无法处理你的消息，请稍后再试。"
     hist += [
         {"role": "user", "content": text},
         {"role": "assistant", "content": reply},

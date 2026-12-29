@@ -1,0 +1,15 @@
+{
+  "enabled": true,
+  "assistant_name": "个人助理",
+  "mode": "fallback",
+  "fallback_message": "抱歉，该内容暂不适合通过当前渠道发送。",
+  "redact_placeholder": "[已脱敏]",
+  "blocked_keywords": [
+    "EXAMPLE_INTERNAL_CODENAME",
+    "EXAMPLE_PRIVATE_TAG"
+  ],
+  "blocked_regex": [
+    "[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\\.[A-Za-z]{2,}",
+    "https?://[A-Za-z0-9.-]+\\.internal(?::\\d+)?(?:/[A-Za-z0-9._~:/?#\\[\\]@!$&'*+%;=-]*)?"
+  ]
+}

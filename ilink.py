@@ -74,6 +74,8 @@ import time
 import urllib.error
 import urllib.request
 
+import outbound_guard
+
 try:
     import fcntl
 except ImportError:  # Windows has no fcntl: the ledger lock degrades
@@ -1163,23 +1165,8 @@ def _fetch_latest_release():
 def _update_notify_text(tag, rel):
     """Notification text for a new release: version, a short excerpt of
     the release notes (mechanical truncation to 800 chars, not a
-    curated summary), the release page link, and the install/postpone
-    question."""
-    body = (rel.get("body") or "").strip()
-    excerpt = body[:800]
-    if len(body) > 800:
-        excerpt += "……"
-    lines = [f"微信桥有新版了：{tag}（当前 {VERSION}）。"]
-    if excerpt:
-        lines.append(f"【更新内容】{excerpt}")
-    else:
-        lines.append("【更新内容】（本次无更新说明）")
-    url = rel.get("html_url") or (
-        "https://github.com/gfydfhcf/wechat-ilink-muse-bridge"
-        f"/releases/tag/{tag}")
-    lines.append(f"详情：{url}")
-    lines.append("回「安装更新」我就在后台装好告诉你，回「暂时别了」就先不装。")
-    return "\n".join(lines)
+    curated summary), and the install/postpone question."""
+    return outbound_guard.format_update_notify_text(tag, VERSION, rel)
 
 
 class VersionNotifyCorrupt(Exception):
@@ -2765,10 +2752,10 @@ BIND_CLAIM_MAX_AGE_SECS = 24 * 3600  # a claim older than this is stale:
 # a re-run after a day resumes nothing — the deployer opens a fresh
 # window instead of adopting a day-old first sender.
 WELCOME_MESSAGES = [
-    "欢迎使用 WeChat iLink Muse Bridge！",
-    "绑定成功，当前微信账号已设为 Owner。今后只有 Owner 以及你手动批准的账号可以与我聊天。",
+    f"欢迎使用{outbound_guard.DEFAULT_ASSISTANT_NAME}！",
+    "绑定成功，当前微信账号已设为主账号。今后只有主账号以及你手动批准的账号可以与我聊天。",
     "现在可以直接给我发送消息了。",
-    "顺便问一句：要不要订阅本项目的更新提醒？有新版时我会在微信上告诉你。回复「订阅」就开通，随时回「取消订阅」就能关。",
+    "顺便问一句：要不要订阅版本更新提醒？有新版时我会在微信上告诉你。回复「订阅」就开通，随时回「取消订阅」就能关。",
 ]
 
 
@@ -2949,8 +2936,9 @@ def _deliver_pending_welcome(token):
         print("BIND_NO_CONTEXT_TOKEN")
         return 1
     claim = str(state.get("claim_id") or state.get("claimed_at") or "bind")
+    welcome_messages = outbound_guard.format_welcome_messages(WELCOME_MESSAGES)
     sent = int(state.get("welcome_sent") or 0)
-    while sent < len(WELCOME_MESSAGES):
+    while sent < len(welcome_messages):
         client_id = f"muse-wechat-bind-{claim}-{sent}"
         # Welcome bubbles are recorded in the send ledger (round 4,
         # M-14), keyed deterministically like their client_id: a
@@ -2970,7 +2958,7 @@ def _deliver_pending_welcome(token):
             # audit trail for this bubble.
             pass
         ok, code = _send_welcome_segment(owner_id, ctx,
-                                         WELCOME_MESSAGES[sent], token,
+                                         welcome_messages[sent], token,
                                          client_id)
         if code == -14:
             # Same 1-hour stale window as the send commands (round
@@ -2984,7 +2972,7 @@ def _deliver_pending_welcome(token):
             _mark_send_ledger_sent(wkey, client_id, to=owner_id,
                                    kind="welcome",
                                    text_hash=_send_text_hash(
-                                       WELCOME_MESSAGES[sent]))
+                                       welcome_messages[sent]))
         except Exception as e:
             # Ledger is an audit trail here, not the progress record
             # (bind_state already tracks welcome_sent): warn and
@@ -3272,8 +3260,10 @@ class _NoRedirectHandler(urllib.request.HTTPRedirectHandler):
 
 
 # Module-level opener for api(): same default handlers as urlopen,
-# except redirects are refused outright (see _NoRedirectHandler).
-_API_OPENER = urllib.request.build_opener(_NoRedirectHandler())
+# except redirects are refused outright (see _NoRedirectHandler),
+# with dynamic HTTP_PROXY/HTTPS_PROXY/ALL_PROXY support.
+_API_OPENER = outbound_guard.build_http_opener(_NoRedirectHandler())
+urllib.request.install_opener(outbound_guard.build_http_opener())
 
 
 def api(method, path, body=None, token=None, timeout=40):
@@ -3935,6 +3925,7 @@ def cmd_commit():
 
 
 def _send_raw(to_user_id, context_token, text, token, client_id=None):
+    text = outbound_guard.sanitize_outbound_text(text)
     if client_id is None:
         client_id = f"muse-wechat-{secrets.token_hex(16)}"
     body = {
@@ -4795,6 +4786,7 @@ def cmd_proactive(to_user_id, text, key=None):
     if not ctx:
         print("NO_CONTEXT_TOKEN")
         return 1
+    text = outbound_guard.sanitize_outbound_text(text)
     try:
         t0 = time.time()
         data = _send_with_network_retry(
@@ -4925,6 +4917,7 @@ def cmd_send(to_user_id, context_token, text, key=None):
             return 0
     else:
         client_id = f"muse-wechat-{secrets.token_hex(16)}"
+    text = outbound_guard.sanitize_outbound_text(text)
     body = {
         "msg": {
             "from_user_id": "",
@@ -5852,6 +5845,7 @@ def _aes_ecb_encrypt(data: bytes, key: bytes) -> bytes:
 
 def _send_item_raw(to_user_id, context_token, item, token, client_id=None):
     """sendmessage 的通用封装：item 是任意 MessageItem（文本/图片/文件）。"""
+    item = outbound_guard.sanitize_message_item(item)
     if client_id is None:
         client_id = f"muse-wechat-{secrets.token_hex(16)}"
     body = {
@@ -6636,7 +6630,7 @@ _SMOKE_PNG_B64 = (
     "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNk"
     "+M9QDwADhgGAWjR9awAAAABJRU5ErkJggg=="
 )
-_SMOKE_TEXT = ("🔥 冒烟测试：这条是 ilink.py smoke-test 发出的测试消息，"
+_SMOKE_TEXT = ("连通性测试：这是一条自动发送的测试消息，"
                "下一条是测试图片，收到请忽略。")
 
 

@@ -18,6 +18,28 @@ the human: scanning a QR code.
   ledger next to a surviving audit log makes `health` warn, and
   retries may resend until the ledger rebuilds.
 
+## 0.5 Outbound Guard Configuration (`guard_config.json`)
+
+Before logging in or handling live messages, set up the local outbound
+sanitization config from the repository template:
+
+```bash
+cp guard_config.example.json guard_config.json
+```
+
+- Edit `guard_config.json` to configure `enabled`, `assistant_name`
+  (default `"个人助理"`), `mode` (`"fallback"` or `"redact"`),
+  `fallback_message`, `redact_placeholder`, `blocked_keywords`, and
+  `blocked_regex` according to your deployment requirements.
+- You can also store the file in a persistent directory (for example
+  under `$ILINK_DATA_DIR`) and point `GUARD_CONFIG_PATH` to it.
+- If the user has not provided custom rules yet, remind the user to
+  configure `guard_config.json` before production use (when the file is
+  missing, outbound messages pass through unchanged with a local warning
+  log).
+- Never commit `guard_config.json`, `.env`, or local override files
+  (they are listed in `.gitignore`).
+
 ## 1. Log in (human scans once)
 
 ```bash

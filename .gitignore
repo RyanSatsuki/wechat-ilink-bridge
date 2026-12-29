@@ -10,3 +10,11 @@ rescan_notified
 __pycache__/
 *.pyc
 .venv/
+
+# 本地脱敏规则、环境变量与覆盖配置，禁止提交
+guard_config.json
+guard_config.local.json
+.env
+.env.*
+!.env.example
+*.local.json
