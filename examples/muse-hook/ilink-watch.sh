@@ -132,6 +132,66 @@ LEDGER_CORRUPT=$BRIDGE/ledger_corrupt.json
 DOWNLINK_DEAD=$BRIDGE/downlink_dead.json
 DRY=${HATCH_HOOK_DRY_RUN:-0}
 
+# Hybrid 极速空转快路径（纯 Shell 内置判断，零 Python / 零 jq / 零 find）：
+# 适配 1~2 秒本地 Hook 唤醒间隔。当 daemon 存活、pending/processing 均为空、
+# 无异常标记文件、daemon 状态为近期 ok、小时级 version-check 尚未到期且无活跃
+# 告警状态时，直接 silent + exit 0，把空转耗时压到毫秒级。任一条件不满足则
+# 立即回落到下方完整状态机，不丢失任何告警、恢复或崩溃回收逻辑。
+if [ "$DAEMON_ALIVE" = "1" ] && [ ! -s "$PENDING" ] && [ ! -f "$PROC" ] \
+   && [ ! -f "$STATE_DIR/ilink-stuck-recycled" ] \
+   && [ ! -f "$LEDGER_CORRUPT" ] && [ ! -f "$DOWNLINK_DEAD" ]; then
+  _fast_corrupt=0
+  for _cf in "$STATE_DIR"/ilink-pending.json.corrupt-*; do
+    if [ -e "$_cf" ]; then _fast_corrupt=1; break; fi
+  done
+  _st_file="$STATE_DIR/ilink-daemon-status.json"
+  if [ "$_fast_corrupt" -eq 0 ] && [ -f "$_st_file" ] && [ -f "$ALERT" ]; then
+    _st_body=$(< "$_st_file")
+    _alert_body=$(< "$ALERT")
+    if [[ "$_st_body" =~ \"poll\"[[:space:]]*:[[:space:]]*\"ok\" ]] \
+       && [[ "$_alert_body" =~ \"vc_last\"[[:space:]]*:[[:space:]]*([0-9]+) ]]; then
+      _vc_fast=${BASH_REMATCH[1]}
+      _st_ts_fast=0
+      if [[ "$_st_body" =~ \"ts\"[[:space:]]*:[[:space:]]*([0-9]+) ]]; then
+        _st_ts_fast=${BASH_REMATCH[1]}
+      fi
+      if [ "$_vc_fast" -gt 0 ] && [ $((NOW - _vc_fast)) -lt 3600 ] \
+         && { [ "$_st_ts_fast" -eq 0 ] || [ $((NOW - _st_ts_fast)) -le 120 ]; } \
+         && ! [[ "$_alert_body" =~ \"(exp_since|err_since|commit_since|owner_since|seen_corrupt_since|pending_corrupt_since|ledger_corrupt_since|downlink_dead_since|daemon_stale_last|stuck_since)\"[[:space:]]*:[[:space:]]*[1-9] ]]; then
+        silent "daemon ok"
+        exit 0
+      fi
+    fi
+  fi
+fi
+
+# 唤醒上下文裁剪视图：仅裁剪注入给 Agent 的近期历史片段，不改动磁盘上的
+# chatlog.md 原文与月度归档（可通过 CHATLOG_MAX_TURNS / CHATLOG_MAX_CHARS 覆盖）。
+chatlog_context_extra() {
+  local cl="$BRIDGE/chatlog.md"
+  [ -s "$cl" ] || return 0
+  local max_turns="${CHATLOG_MAX_TURNS:-8}"
+  local max_chars="${CHATLOG_MAX_CHARS:-300}"
+  case "$max_turns" in ''|*[!0-9]*) max_turns=8 ;; esac
+  case "$max_chars" in ''|*[!0-9]*) max_chars=300 ;; esac
+  [ "$max_turns" -gt 0 ] || return 0
+  local arr
+  arr=$(jq -c -R -s --argjson mt "$max_turns" --argjson mc "$max_chars" '
+    split("\n")
+    | map(select(length > 0))
+    | if $mt <= 0 then [] else .[-$mt:] end
+    | map(
+        if ($mc > 0 and length > $mc) then
+          (if $mc >= 3 then .[0:($mc - 3)] + "..." else .[0:$mc] end)
+        else .
+        end
+      )
+  ' "$cl" 2>/dev/null || true)
+  if [ -n "$arr" ] && [ "$arr" != "[]" ]; then
+    printf ',"recent_chatlog":%s' "$arr"
+  fi
+}
+
 now() { date '+%Y-%m-%d %H:%M:%S'; }
 
 # 带时间戳的一行日志进 poll.log（脚本平时落痕的地方；dry-run 不写）
@@ -776,7 +836,8 @@ if [ -s "$PENDING" ]; then
         aset stuck_last "$NOW"
         extra=",\"stuck_alert\":true,\"stuck_minutes\":$(( (NOW - stuck_since) / 60 ))"
       fi
-      wake "pending_wechat_messages" "{\"count\":$cnt,\"pending_file\":\"$PENDING\"$extra}"
+      cl_extra=$(chatlog_context_extra)
+      wake "pending_wechat_messages" "{\"count\":$cnt,\"pending_file\":\"$PENDING\"$extra$cl_extra}"
     fi
   else
     silent "pending file empty"
@@ -1010,7 +1071,8 @@ else
           log "worker actively processing, batch left to it"
           silent "worker actively processing"
         else
-          wake "new_wechat_messages" "{\"count\":$cnt,\"pending_file\":\"$PENDING\"$rec_extra}"
+          cl_extra=$(chatlog_context_extra)
+          wake "new_wechat_messages" "{\"count\":$cnt,\"pending_file\":\"$PENDING\"$rec_extra$cl_extra}"
         fi
       fi
     elif [ -n "$recovered" ]; then

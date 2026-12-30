@@ -113,11 +113,55 @@ inside a WeChat conversation itself.
 **Muse 部署默认走混合驱动**：`ilink.py daemon` 常驻轮询（落盘、点亮 typing、提交游标，不唤醒 worker、不回消息）+ hook 只干唤醒、告警和自检，见下文 Hybrid 驱动一节。hook-only（只用 hook 轮询）是备选，只在跑不了常驻 daemon 的环境用。
 
 **If you run inside Muse with its hook runtime available** (production
-setup): wire `examples/muse-hook/ilink-watch.sh` as a hook that runs every
-~5 seconds. Read `examples/muse-hook/README.md` first — the script persists
-each batch to a pending queue before waking you, and you claim it with an
-atomic `mv`. When woken, handle the batch under this contract:
+setup): wire `examples/muse-hook/ilink-watch.sh` as a hook — in Hybrid
+mode (recommended default), run it every **1–2 seconds** (its pure-Shell
+fast path exits in milliseconds without starting Python while the daemon
+heartbeat is fresh and the pending queue is empty, eliminating the gap
+between "typing..." lighting up and worker wakeup); in hook-only fallback
+mode, ~5 seconds is still fine. Read `examples/muse-hook/README.md` first
+— the script persists each batch to a pending queue before waking you, and
+you claim it with an atomic `mv`. When woken, handle the batch under this
+contract:
 
+- **Prefer single-call atomic reply via `fast_reply.py`**: to minimize
+  turn latency and avoid extra tool-call round trips, send text replies
+  with **one** call to `python3 fast_reply.py` (stdin plain text,
+  multi-bubble separated by a standalone `|||` line or `--delimiter`, or
+  `--json` with a JSON array of bubble strings):
+  ```bash
+  python3 fast_reply.py --since <last_message_id> --stop-typing <<'EOF'
+  第一段回复
+  |||
+  第二段回复
+  EOF
+  ```
+  In one process, `fast_reply.py` performs: (1) millisecond pre-send
+  pending queue re-check (pass `--no-recheck` only for trivial one-line
+  replies), (2) mandatory `outbound_guard.sanitize_outbound_text()` on
+  every bubble, (3) sequential multi-bubble delivery over one persistent
+  Keep-Alive connection (`--interval-ms`, default `250`), and (4)
+  automatic `chatlog.md` append (logging the actual sanitized reply) plus
+  marking `ilink-processing.json` / handled `ilink-pending.json` items
+  done.
+  - **Do NOT** run separate `ilink.py append-chatlog` or manually remove
+    `ilink-processing.json` after `fast_reply.py` finishes — doing so
+    duplicates chatlog entries and wastes an extra inference turn.
+  - **Exit code `2` (new pending messages)**: `fast_reply.py` did **not**
+    send because newer unprocessed messages arrived in `pending` while
+    you were composing, and printed those new messages to stdout. Merge
+    them into your context, re-compose against the newest burst (max 3
+    rounds), and call `fast_reply.py` again with the updated `--since`
+    message ID.
+  - **Exit code `3` (`SEND_TIMEOUT_UNCONFIRMED`)**: the send request
+    timed out or returned no receipt. `fast_reply.py` deliberately does
+    **not** retry (to prevent duplicate WeChat messages), has already
+    logged `[SEND_TIMEOUT_UNCONFIRMED]` to `chatlog.md`, and marked the
+    pending batch processed — do **not** manually resend.
+- **Bounded `chatlog` context on cold start**: use the trimmed
+  `recent_chatlog` array already attached to the wake payload (or run
+  `python3 fast_reply.py --read-chatlog`), controlled by
+  `CHATLOG_MAX_TURNS` (default `8`) and `CHATLOG_MAX_CHARS` (default
+  `300`), rather than reading full untruncated `chatlog.md` lines.
 - Reply only to the owner. Enforcement is in code, not on you: `poll`
   only queues senders allowlisted in `owner.json` (`owner_ids`), so any
   batch you are woken with is already the owner's (possibly from one of
@@ -134,7 +178,8 @@ atomic `mv`. When woken, handle the batch under this contract:
   to it too. The first touch is mandatory; the periodic ones are what
   keep a slow turn from being recycled.
 - One composed response per burst: before sending, re-check the
-  pending file; if newer messages arrived while you composed, merge
+  pending file (`fast_reply.py --since <last_message_id>` handles this
+  atomically); if newer messages arrived while you composed, merge
   them and re-compose against the newest context (max 3 rounds).
   Delivery may split into 2–3 short bubbles sent back-to-back when
   the content naturally segments (a reaction, the substance, a
@@ -509,15 +554,18 @@ claim was wrong for these locks).
   the main agent dispatches a worker). Touch
   `ilink-daemon-off` in the state dir to pause leg (a) while the
   bridge is intentionally stopped; remove it to resume.
-- Chatlog rotation: `ilink.py rotate-chatlog` (run by the dispatcher,
-  monthly) archives
-  past-month `chatlog.md` lines into `chatlog-YYYY-MM.md` files and
-  keeps current-month lines in place. Reading the last 30 lines of
-  `chatlog.md` still works after rotation; the archives exist only
-  for manual lookup of older months. Append new lines only through
-  `ilink.py append-chatlog` (text via stdin) — it takes the same
-  lock rotation holds, so an append can never race rotation's
-  read-then-replace and be dropped; never append to `chatlog.md`
+- Chatlog rotation & bounded context reading: `ilink.py rotate-chatlog`
+  (run by the dispatcher, monthly) archives past-month `chatlog.md` lines
+  into `chatlog-YYYY-MM.md` files and keeps current-month lines in place.
+  On wakeup, prefer the trimmed `recent_chatlog` field in the hook wake
+  payload or `python3 fast_reply.py --read-chatlog` (controlled by
+  `CHATLOG_MAX_TURNS`, default `8`, and `CHATLOG_MAX_CHARS`, default `300`)
+  instead of loading full untruncated `chatlog.md` lines; trimming only
+  affects the read view and never alters full `chatlog.md` or monthly
+  archives. When replying via `fast_reply.py`, `chatlog.md` is appended
+  automatically under the shared lock — do not call `ilink.py append-chatlog`
+  a second time. For non-`fast_reply.py` appends, always use
+  `ilink.py append-chatlog` (text via stdin); never append to `chatlog.md`
   directly.
 - The bot only receives messages sent **to the bot**. It cannot read the
   user's main-account chats, contacts, or Moments; the protocol has no

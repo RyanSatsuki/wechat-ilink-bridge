@@ -21,7 +21,7 @@
 #
 # Env: ILINK_HOOK_STATE_DIR (legacy alias ILINK_HOOK_STATE),
 #      ILINK_WARM_IDLE (default 180), ILINK_WARM_TOTAL (default 1800),
-#      ILINK_WARM_POLL (default 5).
+#      ILINK_WARM_POLL (default 2).
 set -uo pipefail
 # M-04 (same as ilink-watch.sh): the warm marker is written via a
 # tmp file + mv, so the umask decides its mode — 077 keeps it 0600.
@@ -32,7 +32,7 @@ WARM=$STATE_DIR/ilink-warm.json
 PENDING=$STATE_DIR/ilink-pending.json
 IDLE=${ILINK_WARM_IDLE:-180}
 TOTAL=${ILINK_WARM_TOTAL:-1800}
-POLL=${ILINK_WARM_POLL:-5}
+POLL=${ILINK_WARM_POLL:-2}
 
 now_s=$(date +%s)
 # Continue `since` from an existing marker so the total cap spans the

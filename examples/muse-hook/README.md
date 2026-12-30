@@ -12,14 +12,16 @@
 微信用户 ──消息──> iLink 服务器
                       │  getupdates（长轮询，服务端 hold ≤35s）
                       ▼
-              ilink-watch.sh        ← Muse hook 脚本，每 5s 跑一轮，
-                      │               每轮就是一次长轮询
-             有新消息 │  先落盘，再 wake
+              ilink-watch.sh        ← Hook 脚本，Hybrid 模式推荐每 1~2s 跑一轮
+                      │               （空转走纯 Shell 快路径，零 Python 启动；
+                      │                hook-only 模式每 5s 一轮长轮询）
+             有新消息 │  先落盘，再 wake（附带裁剪后的 recent_chatlog 窗口）
                       ▼
         ilink-pending.json          ← 待处理队列（原子写入，断电不丢）
                       │  worker 用 mv 原子认领 → ilink-processing.json
                       ▼
-              Muse worker agent     ← 发送前复查队列、合并连发，只回一条；
+              worker agent          ← 优先单次调用 fast_reply.py 原子完成
+                                      发前复查 + 脱敏 + 长连接发送 + 落盘记账；
                                       超过 10 分钟没处理完的批次会被
                                       脚本退回 pending 重新唤醒
 ```

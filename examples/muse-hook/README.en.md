@@ -13,16 +13,18 @@ wiring, the one actually used in production:
 WeChat user ──message──> iLink server
                               │  getupdates (long poll, server holds ≤35s)
                               ▼
-                      ilink-watch.sh        ← Muse hook script, runs every 5s;
-                              │               each run is one long poll
-                     new msgs │  persist first, then wake
+                      ilink-watch.sh        ← hook script, recommended every 1–2s
+                              │               in Hybrid mode (pure-Shell fast path,
+                              │               zero Python startup when idle; ~5s in
+                              │               hook-only fallback mode)
+                     new msgs │  persist first, then wake (with trimmed recent_chatlog)
                               ▼
                 ilink-pending.json          ← pending queue (atomic writes,
                               │               survives power loss)
                               │  worker claims with mv → ilink-processing.json
                               ▼
-                      Muse worker agent     ← pre-send queue re-check, merges
-                                              bursts, sends exactly one reply;
+                      worker agent          ← prefers single-call fast_reply.py for
+                                              recheck + guard + keep-alive send + chatlog;
                                               batches unprocessed after 10 min
                                               are returned to pending by the
                                               script and woken again
