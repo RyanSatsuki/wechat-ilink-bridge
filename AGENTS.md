@@ -116,13 +116,26 @@ inside a WeChat conversation itself.
 setup): wire `examples/muse-hook/ilink-watch.sh` as a hook — in Hybrid
 mode (recommended default), run it every **1–2 seconds** (its pure-Shell
 fast path exits in milliseconds without starting Python while the daemon
-heartbeat is fresh and the pending queue is empty, eliminating the gap
-between "typing..." lighting up and worker wakeup); in hook-only fallback
-mode, ~5 seconds is still fine. Read `examples/muse-hook/README.md` first
-— the script persists each batch to a pending queue before waking you, and
-you claim it with an atomic `mv`. When woken, handle the batch under this
-contract:
+heartbeat is fresh and either `pending` is empty or a non-stale
+`processing` batch is active, eliminating the gap between "typing..."
+lighting up and worker wakeup); in hook-only fallback mode, ~5 seconds
+is still fine. Read `examples/muse-hook/README.md` first — in Hybrid
+mode, `ilink-watch.sh` **automatically performs the atomic `mv` claim
+(`ilink-pending.json` → `ilink-processing.json`) and refreshes its
+timestamp BEFORE waking you**, immediately releasing `pending` so the
+daemon resumes long-polling for follow-up bursts. When woken, handle the
+batch under this contract:
 
+- **No manual claim turn needed in Hybrid mode**: when the wake payload
+  carries `"claimed": true` / `processing_file`, `ilink-watch.sh` has
+  already moved `pending` into `ilink-processing.json` and refreshed its
+  mtime — read `ilink-processing.json` directly instead of spending an
+  extra tool call running `mv`. Only perform manual `mv` + `touch` when
+  running in hook-only fallback mode (no `"claimed": true`). If a worker
+  crashes or stalls past `PROCESSING_STALE_SECONDS` (default `120`s),
+  `ilink-watch.sh` automatically merges any newly landed `pending`
+  messages into `ilink-processing.json`, refreshes its timestamp, and
+  re-wakes a worker.
 - **Prefer single-call atomic reply via `fast_reply.py`**: to minimize
   turn latency and avoid extra tool-call round trips, send text replies
   with **one** call to `python3 fast_reply.py` (stdin plain text,
@@ -135,39 +148,48 @@ contract:
   第二段回复
   EOF
   ```
-  In one process, `fast_reply.py` performs: (1) millisecond pre-send
-  pending queue re-check (pass `--no-recheck` only for trivial one-line
-  replies), (2) mandatory `outbound_guard.sanitize_outbound_text()` on
-  every bubble, (3) sequential multi-bubble delivery over one persistent
-  Keep-Alive connection (`--interval-ms`, default `250`), and (4)
-  automatic `chatlog.md` append (logging the actual sanitized reply) plus
-  marking `ilink-processing.json` / handled `ilink-pending.json` items
-  done.
+  In one process, `fast_reply.py` performs: (1) millisecond (<1ms)
+  pre-send `pending` queue re-check, (2) mandatory
+  `outbound_guard.sanitize_outbound_text()` on every bubble, (3)
+  sequential multi-bubble delivery over one persistent Keep-Alive
+  connection (`--interval-ms`, default `250`), and (4) automatic
+  `chatlog.md` append (logging the actual sanitized reply) plus cleanup
+  of `ilink-processing.json` (and any handled `ilink-pending.json`
+  entries).
+  - **Keep pre-send re-check enabled by default for normal replies**:
+    do **not** pass `--no-recheck` on ordinary user replies to "save
+    time" — checking the local pending queue takes <1ms, and disabling
+    it breaks burst merging when the user sends follow-up messages
+    while you are composing. Reserve `--no-recheck` strictly for urgent
+    out-of-band pushes where merging is explicitly unwanted.
   - **Do NOT** run separate `ilink.py append-chatlog` or manually remove
     `ilink-processing.json` after `fast_reply.py` finishes — doing so
     duplicates chatlog entries and wastes an extra inference turn.
   - **Exit code `2` (new pending messages)**: `fast_reply.py` did **not**
     send because newer unprocessed messages arrived in `pending` while
-    you were composing, and printed those new messages to stdout. Merge
-    them into your context, re-compose against the newest burst (max 3
-    rounds), and call `fast_reply.py` again with the updated `--since`
-    message ID.
+    you were composing. It has already **atomically merged those new
+    `pending` messages into `ilink-processing.json`, cleared
+    `ilink-pending.json` (so the daemon immediately resumes polling),
+    refreshed `ilink-processing.json`'s timestamp**, and printed the new
+    messages to stdout. Merge them into your context, re-compose against
+    the newest burst (max 3 rounds), and call `fast_reply.py` again with
+    the updated `--since` message ID.
   - **Exit code `3` (`SEND_TIMEOUT_UNCONFIRMED`)**: the send request
     timed out or returned no receipt. `fast_reply.py` deliberately does
     **not** retry (to prevent duplicate WeChat messages), has already
-    logged `[SEND_TIMEOUT_UNCONFIRMED]` to `chatlog.md`, and marked the
-    pending batch processed — do **not** manually resend.
-  - **Async callbacks & proactive pushes (empty `pending`)**: you can
-    also call `python3 fast_reply.py` without `--since` when `pending`
-    is empty (e.g. async task results or proactive notifications) — it
-    resolves the bound owner and cached `context_token` automatically,
-    still enforces `outbound_guard`, reuses one Keep-Alive connection
-    for multi-bubble sends, appends the sanitized reply to `chatlog.md`,
-    and silently skips queue cleanup when there is no pending batch. If
-    new unprocessed messages arrive in `pending` while an async task was
-    running (and `--no-recheck` was not passed), it still exits with
-    code `2` and prints those new messages so you can merge context
-    before sending.
+    logged `[SEND_TIMEOUT_UNCONFIRMED]` to `chatlog.md`, and cleaned up
+    `ilink-processing.json` — do **not** manually resend.
+  - **Async callbacks & proactive pushes (empty `pending` & `processing`)**:
+    you can also call `python3 fast_reply.py` without `--since` when
+    both `pending` and `processing` are empty (e.g. async task results
+    or proactive notifications) — it resolves the bound owner and cached
+    `context_token` automatically, still enforces `outbound_guard`,
+    reuses one Keep-Alive connection for multi-bubble sends, appends the
+    sanitized reply to `chatlog.md`, and silently skips queue cleanup.
+    If new unprocessed messages arrive in `pending` while an async task
+    was running (and `--no-recheck` was not passed), it merges them into
+    `processing`, clears `pending`, exits with code `2`, and prints them
+    so you can merge context before sending.
 - **Bounded `chatlog` context on cold start**: use the trimmed
   `recent_chatlog` array already attached to the wake payload (or run
   `python3 fast_reply.py --read-chatlog`), controlled by
@@ -177,17 +199,13 @@ contract:
   only queues senders allowlisted in `owner.json` (`owner_ids`), so any
   batch you are woken with is already the owner's (possibly from one of
   several accounts of the same human).
-- After claiming with `mv`, immediately `touch` the processing file:
-  crash recovery judges staleness by file timestamps, and `mv` preserves
-  the message-arrival time — an un-refreshed claim can be mistaken for a
-  stale one and bounced back to pending. Keep renewing the lease while
-  you work the batch: `touch` the processing file at least about every
-  60 seconds during long reads, long generations and pre-send rechecks
-  — the hook recycles a claim whose ctime is over 10 minutes old, and a
-  live-but-slow worker that stops touching looks exactly like a dead
-  one, so the batch would be re-queued and a second worker could reply
-  to it too. The first touch is mandatory; the periodic ones are what
-  keep a slow turn from being recycled.
+- Keep renewing the `processing` lease during long turns: `touch`
+  `ilink-processing.json` at least every ~60 seconds during long reads
+  or long tool runs (in Hybrid mode `ilink-watch.sh` treats an
+  un-refreshed `processing` file older than `PROCESSING_STALE_SECONDS`,
+  default `120`s, as stale and re-wakes a fallback worker; in hook-only
+  mode, after manual `mv`, immediately `touch` and keep refreshing before
+  the 10-minute recycle window).
 - One composed response per burst: before sending, re-check the
   pending file (`fast_reply.py --since <last_message_id>` handles this
   atomically); if newer messages arrived while you composed, merge

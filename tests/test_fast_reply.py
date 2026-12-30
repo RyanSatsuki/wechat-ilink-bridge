@@ -175,6 +175,8 @@ class FastReplyTest(unittest.TestCase):
                 "text": "第一句",
             }]
         })
+        old_proc_ts = int(time.time()) - 60
+        os.utime(self.processing_path, (old_proc_ts, old_proc_ts))
         self._write_json(self.pending_path, {
             "msgs": [{
                 "message_id": 101,
@@ -201,9 +203,13 @@ class FastReplyTest(unittest.TestCase):
         self.assertIn("NEW_PENDING_MESSAGES:1", stdout)
         self.assertIn("补充一下刚才那件事", stdout)
         self.assertIn("101", stdout)
-        # Processing and pending files remain intact for re-composition.
-        self.assertTrue(os.path.isfile(self.pending_path))
+        # New pending messages merged into processing, pending cleared, processing mtime refreshed.
+        self.assertFalse(os.path.exists(self.pending_path))
         self.assertTrue(os.path.isfile(self.processing_path))
+        with open(self.processing_path, "r", encoding="utf-8") as fh:
+            merged_ids = [m["message_id"] for m in json.load(fh)["msgs"]]
+        self.assertEqual(merged_ids, [100, 101])
+        self.assertGreater(os.path.getmtime(self.processing_path), old_proc_ts + 30)
         self.assertEqual(self._read_chatlog(), "")
 
     def test_no_recheck_skips_pending_and_sends_immediately(self):
@@ -539,8 +545,25 @@ class FastReplyTest(unittest.TestCase):
         self.assertIn("NEW_PENDING_MESSAGES:1", out_buf.getvalue())
         self.assertIn("我改主意了", out_buf.getvalue())
         self.assertEqual(self._read_chatlog(), "")
+        # Exit code 2 must have merged pending into processing and cleared pending!
+        self.assertFalse(os.path.exists(self.pending_path))
+        self.assertTrue(os.path.isfile(self.processing_path))
+        with open(self.processing_path, "r", encoding="utf-8") as fh:
+            merged = json.load(fh)["msgs"]
+        self.assertEqual([m["message_id"] for m in merged], [601])
 
-        # With --no-recheck, async push sends immediately WITHOUT deleting the unread pending msg.
+        # Clean processing and stage a fresh unread pending msg to verify --no-recheck async push
+        # sends immediately WITHOUT deleting the unread pending msg.
+        os.unlink(self.processing_path)
+        self._write_json(self.pending_path, {
+            "msgs": [{
+                "message_id": 602,
+                "from_user_id": "owner-1",
+                "context_token": "ctx-602",
+                "kind": "text",
+                "text": "新的未读消息",
+            }]
+        })
         out_buf2 = io.StringIO()
         with contextlib.redirect_stdout(out_buf2):
             rc2 = fast_reply.run_fast_reply(
@@ -555,7 +578,7 @@ class FastReplyTest(unittest.TestCase):
         self.assertTrue(os.path.isfile(self.pending_path))
         with open(self.pending_path, "r", encoding="utf-8") as fh:
             rem = json.load(fh)["msgs"]
-        self.assertEqual([m["message_id"] for m in rem], [601])
+        self.assertEqual([m["message_id"] for m in rem], [602])
 
 
 
@@ -666,6 +689,271 @@ class WatchFastPathAndChatlogInjectionTest(unittest.TestCase):
         # Disk chatlog.md must remain completely untouched.
         with open(chatlog_path, encoding="utf-8") as fh:
             self.assertEqual(fh.read(), full_disk)
+
+    def _start_hybrid_env(self):
+        with open(os.path.join(self.bridge, "ilink.py"), "w") as fh:
+            fh.write("#!/usr/bin/env python3\nprint('OK')\n")
+        open(os.path.join(self.state, "ilink-daemon-heartbeat"), "w").close()
+        with open(os.path.join(self.state, "ilink-daemon-status.json"), "w") as fh:
+            json.dump({"ts": int(time.time()), "poll": "ok", "msgs": 0, "error": ""}, fh)
+        lock_f = open(os.path.join(self.state, "ilink-driver.lock"), "w")
+        fcntl.flock(lock_f, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        self.addCleanup(lock_f.close)
+        return lock_f
+
+    def _run_watch(self, extra_env=None):
+        open(self.calls, "w").close()
+        env = dict(os.environ)
+        env.update({
+            "ILINK_DATA_DIR": self.bridge,
+            "ILINK_HOOK_STATE_DIR": self.state,
+            "HATCH_HOOK_RUNTIME": self.runtime,
+            "HATCH_HOOK_DRY_RUN": "0",
+            "TRACE_CALLS": self.calls,
+        })
+        if extra_env:
+            env.update(extra_env)
+        r = subprocess.run(["bash", WATCH_SRC], env=env, capture_output=True, text=True, timeout=20)
+        self.assertEqual(r.returncode, 0, f"stderr={r.stderr}")
+        with open(self.calls, encoding="utf-8") as fh:
+            return fh.read(), r.stderr
+
+    def test_hybrid_pending_auto_claimed_to_processing_before_wake(self):
+        self._start_hybrid_env()
+        pend = os.path.join(self.state, "ilink-pending.json")
+        proc = os.path.join(self.state, "ilink-processing.json")
+        with open(pend, "w", encoding="utf-8") as fh:
+            json.dump({"msgs": [{"from_user_id": "owner1", "kind": "text", "message_id": 701, "text": "第一条"}]}, fh)
+
+        calls, _ = self._run_watch()
+        # Pending must be atomically moved to processing and cleared before wake.
+        self.assertFalse(os.path.exists(pend))
+        self.assertTrue(os.path.isfile(proc))
+        with open(proc, encoding="utf-8") as fh:
+            proc_data = json.load(fh)
+        self.assertEqual([m["message_id"] for m in proc_data["msgs"]], [701])
+        wake_lines = [ln for ln in calls.splitlines() if ln.startswith("WAKE pending_wechat_messages ")]
+        self.assertEqual(len(wake_lines), 1)
+        payload = json.loads(wake_lines[0].split(" ", 2)[2])
+        self.assertTrue(payload.get("claimed"))
+        self.assertEqual(payload.get("processing_file"), proc)
+        self.assertEqual(payload.get("count"), 1)
+
+    def test_hybrid_fresh_processing_short_circuits_and_never_overwrites(self):
+        self._start_hybrid_env()
+        # Trap python3 and jq to prove fresh processing uses pure-Shell short-circuit!
+        for tool in ("python3", "jq"):
+            trap = os.path.join(self.trap_bin, tool)
+            with open(trap, "w") as fh:
+                fh.write(f"#!/usr/bin/env bash\necho 'TRAP:{tool} should not be called' >&2\nexit 99\n")
+            os.chmod(trap, 0o755)
+
+        pend = os.path.join(self.state, "ilink-pending.json")
+        proc = os.path.join(self.state, "ilink-processing.json")
+        with open(proc, "w", encoding="utf-8") as fh:
+            json.dump({"msgs": [{"from_user_id": "owner1", "message_id": 710, "text": "正在处理"}]}, fh)
+        with open(pend, "w", encoding="utf-8") as fh:
+            json.dump({"msgs": [{"from_user_id": "owner1", "message_id": 711, "text": "紧跟着补充一句"}]}, fh)
+
+        calls, stderr = self._run_watch({
+            "PATH": self.trap_bin + ":" + os.environ.get("PATH", ""),
+            "PROCESSING_STALE_SECONDS": "120",
+        })
+        self.assertNotIn("TRAP:", stderr)
+        self.assertNotIn("WAKE", calls)
+        self.assertIn("SILENT worker actively processing", calls)
+        # Processing must NOT be overwritten; pending stays intact for fast_reply exit-2 merge.
+        with open(proc, encoding="utf-8") as fh:
+            self.assertEqual([m["message_id"] for m in json.load(fh)["msgs"]], [710])
+        with open(pend, encoding="utf-8") as fh:
+            self.assertEqual([m["message_id"] for m in json.load(fh)["msgs"]], [711])
+
+    def test_hybrid_stale_processing_merges_pending_refreshes_and_rewakes(self):
+        self._start_hybrid_env()
+        pend = os.path.join(self.state, "ilink-pending.json")
+        proc = os.path.join(self.state, "ilink-processing.json")
+        with open(proc, "w", encoding="utf-8") as fh:
+            json.dump({"msgs": [{"from_user_id": "owner1", "message_id": 720, "text": "卡住的旧消息"}]}, fh)
+        old_ts = int(time.time()) - 180
+        os.utime(proc, (old_ts, old_ts))
+        with open(pend, "w", encoding="utf-8") as fh:
+            json.dump({"msgs": [{"from_user_id": "owner1", "message_id": 721, "text": "期间新到的消息"}]}, fh)
+
+        calls, _ = self._run_watch({"PROCESSING_STALE_SECONDS": "120"})
+        # Pending merged into processing and emptied; processing mtime refreshed.
+        self.assertFalse(os.path.exists(pend))
+        self.assertTrue(os.path.isfile(proc))
+        with open(proc, encoding="utf-8") as fh:
+            merged_ids = [m["message_id"] for m in json.load(fh)["msgs"]]
+        self.assertEqual(merged_ids, [720, 721])
+        self.assertGreater(os.path.getmtime(proc), old_ts + 60)
+
+        wake_lines = [ln for ln in calls.splitlines() if ln.startswith("WAKE pending_wechat_messages ")]
+        self.assertEqual(len(wake_lines), 1)
+        payload = json.loads(wake_lines[0].split(" ", 2)[2])
+        self.assertTrue(payload.get("stale_recovered"))
+        self.assertEqual(payload.get("count"), 2)
+
+        # Next immediate tick sees refreshed processing and must NOT double-wake!
+        calls2, _ = self._run_watch({"PROCESSING_STALE_SECONDS": "120"})
+        self.assertNotIn("WAKE", calls2)
+        self.assertIn("SILENT worker actively processing", calls2)
+
+    def test_hybrid_stale_processing_without_pending_refreshes_and_rewakes(self):
+        self._start_hybrid_env()
+        proc = os.path.join(self.state, "ilink-processing.json")
+        with open(proc, "w", encoding="utf-8") as fh:
+            json.dump({"msgs": [{"from_user_id": "owner1", "message_id": 730, "text": "孤立卡住批次"}]}, fh)
+        old_ts = int(time.time()) - 180
+        os.utime(proc, (old_ts, old_ts))
+
+        calls, _ = self._run_watch({"PROCESSING_STALE_SECONDS": "120"})
+        self.assertTrue(os.path.isfile(proc))
+        self.assertGreater(os.path.getmtime(proc), old_ts + 60)
+        wake_lines = [ln for ln in calls.splitlines() if ln.startswith("WAKE pending_wechat_messages ")]
+        self.assertEqual(len(wake_lines), 1)
+        payload = json.loads(wake_lines[0].split(" ", 2)[2])
+        self.assertTrue(payload.get("stale_recovered"))
+        self.assertEqual(payload.get("count"), 1)
+
+        # Next tick must not double-wake.
+        calls2, _ = self._run_watch({"PROCESSING_STALE_SECONDS": "120"})
+        self.assertNotIn("WAKE", calls2)
+
+
+class CreateTimeMsObservabilityTest(unittest.TestCase):
+    def setUp(self):
+        self.data_dir = tempfile.mkdtemp(prefix="ilink-ctms-data-")
+        self.state_dir = tempfile.mkdtemp(prefix="ilink-ctms-state-")
+        self.addCleanup(shutil.rmtree, self.data_dir, ignore_errors=True)
+        self.addCleanup(shutil.rmtree, self.state_dir, ignore_errors=True)
+
+        self._saved = {
+            "BRIDGE": ilink.BRIDGE,
+            "SESSION_FILE": ilink.SESSION_FILE,
+            "CONTACTS_FILE": ilink.CONTACTS_FILE,
+            "CONTACTS_LOCK_FILE": ilink.CONTACTS_LOCK_FILE,
+            "SEEN_FILE": ilink.SEEN_FILE,
+            "QUOTE_CACHE_FILE": ilink.QUOTE_CACHE_FILE,
+            "QUOTE_CACHE_LOCK_FILE": ilink.QUOTE_CACHE_LOCK_FILE,
+            "DELIVERY_PENDING_FILE": ilink.DELIVERY_PENDING_FILE,
+            "TOKEN_STALE_FILE": ilink.TOKEN_STALE_FILE,
+            "api": ilink.api,
+        }
+        ilink.BRIDGE = self.data_dir
+        ilink.SESSION_FILE = os.path.join(self.data_dir, "session.json")
+        ilink.CONTACTS_FILE = os.path.join(self.data_dir, "contacts.json")
+        ilink.CONTACTS_LOCK_FILE = os.path.join(self.data_dir, "contacts.lock")
+        ilink.SEEN_FILE = os.path.join(self.data_dir, "seen_ids.json")
+        ilink.QUOTE_CACHE_FILE = os.path.join(self.data_dir, "quote_cache.json")
+        ilink.QUOTE_CACHE_LOCK_FILE = os.path.join(self.data_dir, "quote_cache.lock")
+        ilink.DELIVERY_PENDING_FILE = os.path.join(self.data_dir, "delivery_pending.json")
+        ilink.TOKEN_STALE_FILE = os.path.join(self.data_dir, "token_stale.json")
+
+        with open(ilink.SESSION_FILE, "w", encoding="utf-8") as fh:
+            json.dump({"bot_token": "tok-ctms", "cursor": ""}, fh)
+        with open(os.path.join(self.data_dir, "owner.json"), "w", encoding="utf-8") as fh:
+            json.dump({"owner_id": "owner-1", "owner_ids": ["owner-1"]}, fh)
+
+    def tearDown(self):
+        for k, v in self._saved.items():
+            setattr(ilink, k, v)
+
+    def test_create_time_ms_extracted_and_persisted_everywhere(self):
+        def fake_api(method, path, body=None, token=None, timeout=40):
+            if path == "ilink/bot/getupdates":
+                return {
+                    "ret": 0,
+                    "get_updates_buf": "BUF-1",
+                    "msgs": [
+                        {
+                            "message_id": 801,
+                            "message_type": 1,
+                            "from_user_id": "owner-1",
+                            "context_token": "ctx-801",
+                            "create_time_ms": 1735500000123,
+                            "item_list": [{"type": 1, "text_item": {"text": "测时间戳"}}],
+                        },
+                        {
+                            "message_id": 802,
+                            "message_type": 2,
+                            "from_user_id": "",
+                            "create_time_ms": 1735500000456,
+                            "item_list": [{"type": 1, "text_item": {"text": "回声消息"}}],
+                        },
+                    ],
+                }
+            raise AssertionError(f"unexpected path: {path}")
+
+        ilink.api = fake_api
+        status, payload = ilink._poll_round()
+        self.assertEqual(status, "ok")
+        self.assertEqual(len(payload["msgs"]), 1)
+        entry = payload["msgs"][0]
+        self.assertEqual(entry["create_time_ms"], 1735500000123)
+
+        # Quote cache preserves create_time_ms for both user msg and bot echo.
+        with open(ilink.QUOTE_CACHE_FILE, encoding="utf-8") as fh:
+            qcache = json.load(fh)["by_id"]
+        self.assertEqual(qcache["801"]["create_time_ms"], 1735500000123)
+        self.assertIn("at", qcache["801"])
+        self.assertEqual(qcache["802"]["create_time_ms"], 1735500000456)
+
+        # Daemon landing persists create_time_ms + landed_at_ms in pending JSON and daemon log.
+        with mock.patch.object(ilink, "_do_typing"):
+            landed = ilink._daemon_land_batch(self.state_dir, payload)
+        self.assertTrue(landed)
+        with open(os.path.join(self.state_dir, "ilink-pending.json"), encoding="utf-8") as fh:
+            pend = json.load(fh)
+        self.assertIsInstance(pend["landed_at_ms"], int)
+        self.assertEqual(pend["msgs"][0]["create_time_ms"], 1735500000123)
+        with open(os.path.join(self.state_dir, "ilink-daemon.log"), encoding="utf-8") as fh:
+            dlog = fh.read()
+        self.assertIn("create_time_ms=1735500000123", dlog)
+        self.assertIn("landed_at_ms=", dlog)
+
+    def test_missing_or_malformed_create_time_ms_degrades_gracefully(self):
+        def fake_api(method, path, body=None, token=None, timeout=40):
+            if path == "ilink/bot/getupdates":
+                return {
+                    "ret": 0,
+                    "get_updates_buf": "BUF-2",
+                    "msgs": [
+                        {
+                            "message_id": 811,
+                            "message_type": 1,
+                            "from_user_id": "owner-1",
+                            "context_token": "ctx-811",
+                            "item_list": [{"type": 1, "text_item": {"text": "无时间戳"}}],
+                        },
+                        {
+                            "message_id": 812,
+                            "message_type": 1,
+                            "from_user_id": "owner-1",
+                            "context_token": "ctx-812",
+                            "create_time_ms": "not-a-timestamp",
+                            "item_list": [{"type": 1, "text_item": {"text": "非法时间戳"}}],
+                        },
+                    ],
+                }
+            raise AssertionError(f"unexpected path: {path}")
+
+        ilink.api = fake_api
+        status, payload = ilink._poll_round()
+        self.assertEqual(status, "ok")
+        self.assertEqual(len(payload["msgs"]), 2)
+        for entry in payload["msgs"]:
+            self.assertIsNone(entry.get("create_time_ms"))
+
+        with mock.patch.object(ilink, "_do_typing"):
+            landed = ilink._daemon_land_batch(self.state_dir, payload)
+        self.assertTrue(landed)
+        with open(os.path.join(self.state_dir, "ilink-pending.json"), encoding="utf-8") as fh:
+            pend = json.load(fh)
+        self.assertIsInstance(pend["landed_at_ms"], int)
+        with open(os.path.join(self.state_dir, "ilink-daemon.log"), encoding="utf-8") as fh:
+            dlog = fh.read()
+        self.assertIn("received 2 message(s) landed_at_ms=", dlog)
 
 
 if __name__ == "__main__":

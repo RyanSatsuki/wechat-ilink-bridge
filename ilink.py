@@ -3593,6 +3593,22 @@ def _report_token_status():
     return 2
 
 
+def _extract_create_time_ms(msg, item=None):
+    """Defensively extract server-side create_time_ms (int ms) from a
+    getupdates message or item; returns None when absent or unparseable."""
+    for src in (msg, item):
+        if not isinstance(src, dict):
+            continue
+        raw = src.get("create_time_ms")
+        if raw is None or isinstance(raw, bool):
+            continue
+        try:
+            return int(raw)
+        except (TypeError, ValueError):
+            continue
+    return None
+
+
 def _poll_round():
     """One long-poll round, in-process (no stdout, no exit codes).
 
@@ -3667,6 +3683,7 @@ def _poll_round():
     pending_svr = {}
     echo_ids = set()  # bot message_ids echoed back this round (delivery confirmations)
     for m in fresh:
+        create_time_ms = _extract_create_time_ms(m)
         if m.get("message_type") == 2:
             # The bot's own words echoed back: cache only, never queue.
             # No media download here: a descriptor is enough for a
@@ -3685,9 +3702,12 @@ def _poll_round():
                     parts.append(_quote_media_descriptor(t, item))
                     kinds.append(ITEM_TYPE_NAMES.get(t, "text"))
             if parts and m.get("message_id"):
-                pending_entries[str(m["message_id"])] = {
+                echo_entry = {
                     "text": "\n".join(parts), "kind": kinds[0],
                     "from": "bot", "at": int(time.time())}
+                if create_time_ms is not None:
+                    echo_entry["create_time_ms"] = create_time_ms
+                pending_entries[str(m["message_id"])] = echo_entry
             if m.get("message_id"):
                 # Echo of a message this bot sent: the delivery
                 # confirmation signal (issue #8, item 3). The id alone
@@ -3729,6 +3749,12 @@ def _poll_round():
             kind = ITEM_TYPE_NAMES.get(t, f"unknown_{t}")
             entry = {"from_user_id": from_id, "context_token": ctx, "kind": kind,
                      "message_id": m.get("message_id")}
+            item_create_time_ms = (
+                create_time_ms if create_time_ms is not None
+                else _extract_create_time_ms(None, item)
+            )
+            if item_create_time_ms is not None:
+                entry["create_time_ms"] = item_create_time_ms
             if t == 1:  # TEXT
                 entry["text"] = (item.get("text_item") or {}).get("text", "")
                 if entry["text"]:
@@ -3797,6 +3823,8 @@ def _poll_round():
             cache_entry = {"text": "\n".join(cache_parts),
                            "kind": cache_kinds[0] if cache_kinds else "text",
                            "from": "user", "at": int(time.time())}
+            if create_time_ms is not None:
+                cache_entry["create_time_ms"] = create_time_ms
             pending_entries[str(m["message_id"])] = cache_entry
     if pending_entries or pending_svr:
         _quote_cache_upsert(pending_entries, pending_svr)
@@ -5549,8 +5577,20 @@ def _daemon_land_batch(state_dir, payload):
     # typing round trip below (getconfig + sendtyping can take 60s+),
     # so a slow typing cannot push the heartbeat past the hook's
     # 60s stale threshold and trip a spurious daemon_stale alert.
-    _atomic_write(pending, lambda f: json.dump({"msgs": msgs}, f, ensure_ascii=False))
-    _daemon_log(state_dir, f"received {len(msgs)} message(s)")
+    landed_at_ms = int(time.time() * 1000)
+    _atomic_write(pending, lambda f: json.dump(
+        {"msgs": msgs, "landed_at_ms": landed_at_ms}, f, ensure_ascii=False))
+    ct_vals = [m["create_time_ms"] for m in msgs
+               if isinstance(m, dict) and m.get("create_time_ms") is not None]
+    if ct_vals:
+        ct_str = (f"{ct_vals[0]}..{ct_vals[-1]}" if len(ct_vals) > 1
+                  else str(ct_vals[0]))
+        _daemon_log(state_dir,
+                    f"received {len(msgs)} message(s) "
+                    f"create_time_ms={ct_str} landed_at_ms={landed_at_ms}")
+    else:
+        _daemon_log(state_dir,
+                    f"received {len(msgs)} message(s) landed_at_ms={landed_at_ms}")
     owner = _daemon_load_owner_id()
     sender = (msgs[0] or {}).get("from_user_id") if msgs else ""
     if owner and sender and str(sender) == str(owner):

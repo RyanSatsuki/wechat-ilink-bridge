@@ -131,14 +131,17 @@ ALERT=$BRIDGE/alert-state.json
 LEDGER_CORRUPT=$BRIDGE/ledger_corrupt.json
 DOWNLINK_DEAD=$BRIDGE/downlink_dead.json
 DRY=${HATCH_HOOK_DRY_RUN:-0}
+PROCESSING_STALE_SECONDS=${PROCESSING_STALE_SECONDS:-120}
+case "$PROCESSING_STALE_SECONDS" in ''|*[!0-9]*) PROCESSING_STALE_SECONDS=120 ;; esac
 
-# Hybrid 极速空转快路径（纯 Shell 内置判断，零 Python / 零 jq / 零 find）：
-# 适配 1~2 秒本地 Hook 唤醒间隔。当 daemon 存活、pending/processing 均为空、
-# 无异常标记文件、daemon 状态为近期 ok、小时级 version-check 尚未到期且无活跃
-# 告警状态时，直接 silent + exit 0，把空转耗时压到毫秒级。任一条件不满足则
-# 立即回落到下方完整状态机，不丢失任何告警、恢复或崩溃回收逻辑。
-if [ "$DAEMON_ALIVE" = "1" ] && [ ! -s "$PENDING" ] && [ ! -f "$PROC" ] \
-   && [ ! -f "$STATE_DIR/ilink-stuck-recycled" ] \
+# Hybrid 极速空转与活跃短路快路径（纯 Shell 内置判断，零 Python / 零 jq / 零 find）：
+# 适配 1~2 秒本地 Hook 唤醒间隔：
+#   1) 若 processing 已存在且未超过 PROCESSING_STALE_SECONDS（活跃 worker 正在处理），
+#      即使 pending 来了新消息也严禁覆盖 processing、不重复唤醒，直接 silent + exit 0，
+#      新消息交由当前 worker 调用 fast_reply.py 时通过退出码 2 合并；
+#   2) 若 pending 与 processing 均为空且无待处理告警/维护，直接 silent + exit 0。
+# 任一告警/恢复/损坏条件触发时自动回落到下方完整状态机。
+if [ "$DAEMON_ALIVE" = "1" ] && [ ! -f "$STATE_DIR/ilink-stuck-recycled" ] \
    && [ ! -f "$LEDGER_CORRUPT" ] && [ ! -f "$DOWNLINK_DEAD" ]; then
   _fast_corrupt=0
   for _cf in "$STATE_DIR"/ilink-pending.json.corrupt-*; do
@@ -158,8 +161,17 @@ if [ "$DAEMON_ALIVE" = "1" ] && [ ! -s "$PENDING" ] && [ ! -f "$PROC" ] \
       if [ "$_vc_fast" -gt 0 ] && [ $((NOW - _vc_fast)) -lt 3600 ] \
          && { [ "$_st_ts_fast" -eq 0 ] || [ $((NOW - _st_ts_fast)) -le 120 ]; } \
          && ! [[ "$_alert_body" =~ \"(exp_since|err_since|commit_since|owner_since|seen_corrupt_since|pending_corrupt_since|ledger_corrupt_since|downlink_dead_since|daemon_stale_last|stuck_since)\"[[:space:]]*:[[:space:]]*[1-9] ]]; then
-        silent "daemon ok"
-        exit 0
+        if [ -s "$PROC" ]; then
+          _pm_fast=$(stat -c %Y "$PROC" 2>/dev/null || echo 0)
+          case "$_pm_fast" in ''|*[!0-9]*) _pm_fast=0 ;; esac
+          if [ "$_pm_fast" -gt 0 ] && [ $((NOW - _pm_fast)) -lt "$PROCESSING_STALE_SECONDS" ]; then
+            silent "worker actively processing"
+            exit 0
+          fi
+        elif [ ! -s "$PENDING" ]; then
+          silent "daemon ok"
+          exit 0
+        fi
       fi
     fi
   fi
@@ -291,16 +303,96 @@ warm_alive() {
 }
 
 # 冷启动突发去重：worker 认领 processing 后在回复生成期间会周期性 touch 续租；
-# mtime < 90s 说明已有活跃 worker 正在处理，新的 pending 留给它在发送前复查或
-# 进入 warm 后接手，不再重复 wake 第二个 worker。超过 90s（例如已崩溃）返回假，
-# 不影响后续 wake 或崩溃回收。
+# Hybrid 模式下以 PROCESSING_STALE_SECONDS（默认 120s）判活，hook-only 保持 90s；
+# 未超时期间说明已有活跃 worker 正在处理，严禁覆盖 processing 或重复唤醒，
+# 新到达的 pending 交由当前 worker 调用 fast_reply.py 时通过退出码 2 合并。
 proc_active() {
   [ -s "$PROC" ] || return 1
-  local now2 pm
+  local now2 pm thresh
   now2=$(date +%s)
   pm=$(stat -c %Y "$PROC" 2>/dev/null || echo 0)
   case "$pm" in ''|*[!0-9]*) return 1 ;; esac
-  [ "$pm" -gt 0 ] && [ $((now2 - pm)) -lt 90 ]
+  if [ "$DAEMON_ALIVE" = "1" ]; then
+    thresh=$PROCESSING_STALE_SECONDS
+  else
+    thresh=90
+  fi
+  [ "$pm" -gt 0 ] && [ $((now2 - pm)) -lt "$thresh" ]
+}
+
+# 安全合并 pending -> processing（零竞态）：先原子改名 pending 为临时快照，
+# 立刻释放 pending 让 daemon 恢复轮询，再将旧 processing + 快照按 message_id
+# 去重合并写回 processing（0600 + fsync + 原子替换）并刷新时间戳。
+merge_pending_into_proc() {
+  [ -s "$PENDING" ] || return 0
+  local snap="$PENDING.merging.$$"
+  if ! mv "$PENDING" "$snap" 2>/dev/null; then
+    return 1
+  fi
+  local rc=0
+  python3 - "$PROC" "$snap" <<'PYEOF' || rc=$?
+import json, os, sys
+proc_path, snap_path = sys.argv[1], sys.argv[2]
+def load_msgs(path):
+    with open(path, encoding="utf-8") as f:
+        data = json.load(f)
+    if not isinstance(data, dict) or not isinstance(data.get("msgs"), list):
+        raise ValueError("invalid queue shape")
+    return data, [m for m in data["msgs"] if isinstance(m, dict)]
+try:
+    snap_data, snap_msgs = load_msgs(snap_path)
+except Exception:
+    sys.exit(3)
+try:
+    proc_data, proc_msgs = load_msgs(proc_path)
+except Exception:
+    # processing 损坏：隔离保留现场后直接用新批次替换
+    sys.exit(2)
+seen, merged = set(), []
+for msg in proc_msgs + snap_msgs:
+    mid = msg.get("message_id")
+    if mid is not None:
+        key = str(mid)
+        if key in seen:
+            continue
+        seen.add(key)
+    merged.append(msg)
+out = dict(proc_data)
+out["msgs"] = merged
+tmp = f"{proc_path}.merge.{os.getpid()}"
+fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+try:
+    with os.fdopen(fd, "w", encoding="utf-8") as f:
+        json.dump(out, f, ensure_ascii=False)
+        f.flush()
+        os.fsync(f.fileno())
+    os.chmod(tmp, 0o600)
+    os.replace(tmp, proc_path)
+except Exception:
+    try:
+        os.unlink(tmp)
+    except OSError:
+        pass
+    sys.exit(3)
+PYEOF
+  if [ "$rc" -eq 0 ]; then
+    rm -f "$snap"
+    touch "$PROC"
+    return 0
+  elif [ "$rc" -eq 2 ]; then
+    local iso="$PROC.corrupt-$(date +%s)-$$"
+    mv "$PROC" "$iso" 2>/dev/null || true
+    mv "$snap" "$PROC"
+    touch "$PROC"
+    log_line "PROCESSING_CORRUPT: $PROC unparseable during merge, quarantined as $iso"
+    return 0
+  else
+    # 合并失败时尽量把快照还回 pending，避免丢消息
+    if [ ! -e "$PENDING" ]; then
+      mv "$snap" "$PENDING" 2>/dev/null || true
+    fi
+    return 1
+  fi
 }
 
 # Hybrid 告警同步：daemon 活着时，拉消息和 token/轮询状态都在 daemon
@@ -837,17 +929,73 @@ if [ -s "$PENDING" ]; then
         extra=",\"stuck_alert\":true,\"stuck_minutes\":$(( (NOW - stuck_since) / 60 ))"
       fi
       cl_extra=$(chatlog_context_extra)
-      wake "pending_wechat_messages" "{\"count\":$cnt,\"pending_file\":\"$PENDING\"$extra$cl_extra}"
+      if [ "$DAEMON_ALIVE" = "1" ] && [ "$DRY" != "1" ]; then
+        if [ ! -s "$PROC" ]; then
+          # Hybrid 原子认领：唤醒前先 mv pending -> processing 并刷新 mtime，
+          # 立即释放 pending 让 daemon 恢复长轮询拉取后续连发消息。
+          mv "$PENDING" "$PROC"
+          touch "$PROC"
+          wake "pending_wechat_messages" "{\"count\":$cnt,\"processing_file\":\"$PROC\",\"pending_file\":\"$PENDING\",\"claimed\":true$extra$cl_extra}"
+        else
+          # proc_active 为假说明 processing 已超时：安全合并 pending 进 processing
+          # 并清空 pending，刷新 processing 时间戳后重新唤醒兜底。
+          if merge_pending_into_proc; then
+            cnt=$(queue_count "$PROC")
+            log "re-waking stale processing batch after merging pending ($cnt messages)"
+            wake "pending_wechat_messages" "{\"count\":$cnt,\"processing_file\":\"$PROC\",\"pending_file\":\"$PENDING\",\"claimed\":true,\"stale_recovered\":true$extra$cl_extra}"
+          else
+            log "stale processing merge into proc failed, keeping pending for next round"
+            silent "stale processing merge failed"
+          fi
+        fi
+      else
+        wake "pending_wechat_messages" "{\"count\":$cnt,\"pending_file\":\"$PENDING\"$extra$cl_extra}"
+      fi
     fi
   else
     silent "pending file empty"
   fi
   # 分支已结束（wake/silent 为最后调用）
 elif [ "$DAEMON_ALIVE" = "1" ]; then
-  # Hybrid：daemon 活着，拉消息归它；本轮只按 daemon 的状态文件同步告警。
-  # commit 待提交账本不动——daemon 自己每轮开头补交，hook 在这里碰它
-  # 会和 daemon 的补交撞车（commit 虽幂等，但归属必须唯一）。
-  daemon_alert_sync
+  # Hybrid：daemon 活着，拉消息归它；先看是否存在已超时的未完成 processing
+  # （仅在 daemon 状态健康/无异常且非 warm 守候时兜底重唤醒，不抢占 token_expired
+  # 等高优告警）；新鲜 processing 则直接静默，不覆盖、不重复唤醒。
+  _st_poll=""
+  if [ -f "$STATE_DIR/ilink-daemon-status.json" ]; then
+    _st_poll=$(jq -r '.poll // empty' "$STATE_DIR/ilink-daemon-status.json" 2>/dev/null || true)
+  fi
+  if [ -s "$PROC" ] && { [ -z "$_st_poll" ] || [ "$_st_poll" = "ok" ]; }; then
+    if proc_active; then
+      silent "worker actively processing"
+    elif ! warm_alive && [ "$DRY" != "1" ]; then
+      # 若此时没有任何待报平安的历史告警，直接刷新 processing 时间戳并兜底重唤醒。
+      _has_rec=0
+      if [ "$(astate daemon_stale_last)" -gt 0 ] || [ "$(astate exp_since)" -gt 0 ] \
+         || [ "$(astate err_since)" -gt 0 ] || [ "$(astate commit_since)" -gt 0 ] \
+         || [ "$(astate owner_since)" -gt 0 ] || [ "$(astate seen_corrupt_since)" -gt 0 ]; then
+        _has_rec=1
+      fi
+      if [ "$_has_rec" -eq 0 ]; then
+        proc_cnt=$(queue_count "$PROC")
+        if [ "${proc_cnt:-0}" -gt 0 ] 2>/dev/null; then
+          touch "$PROC"
+          log "re-waking stale processing batch ($proc_cnt messages)"
+          cl_extra=$(chatlog_context_extra)
+          wake "pending_wechat_messages" "{\"count\":$proc_cnt,\"processing_file\":\"$PROC\",\"pending_file\":\"$PENDING\",\"claimed\":true,\"stale_recovered\":true$cl_extra}"
+        else
+          daemon_alert_sync
+        fi
+      else
+        daemon_alert_sync
+      fi
+    else
+      daemon_alert_sync
+    fi
+  else
+    # commit 待提交账本不动——daemon 自己每轮开头补交，hook 在这里碰它
+    # 会和 daemon 的补交撞车（commit 虽幂等，但归属必须唯一）。
+    daemon_alert_sync
+  fi
 elif [ "$DAEMON_WEDGED" = "1" ]; then
   # daemon 占着锁但心跳过期：卡住了，不是死了。绝不接管拉消息（它在途
   # 的一轮可能还在提交，接管会交叠）；只每小时告警一次，等它自己恢复

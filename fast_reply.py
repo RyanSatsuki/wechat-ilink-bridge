@@ -274,6 +274,86 @@ def _atomic_write_json(path: str, data: dict[str, Any]) -> None:
         raise
 
 
+def merge_pending_into_processing(
+    pending_path: str | None,
+    processing_path: str | None,
+) -> list[dict[str, Any]]:
+    """Atomically claim pending_path, merge its messages into processing_path,
+    clear pending_path so daemon immediately resumes polling, and refresh
+    processing_path's timestamp.
+    """
+    if not pending_path or not processing_path or not os.path.exists(pending_path):
+        return []
+
+    snapshots: list[tuple[str, str]] = []
+    if os.path.isdir(pending_path):
+        for name in sorted(os.listdir(pending_path)):
+            if not name.endswith(".json") or ".corrupt-" in name:
+                continue
+            fpath = os.path.join(pending_path, name)
+            if not os.path.isfile(fpath):
+                continue
+            snap = f"{fpath}.merging.{os.getpid()}"
+            try:
+                os.replace(fpath, snap)
+                snapshots.append((fpath, snap))
+            except OSError:
+                continue
+    elif os.path.isfile(pending_path):
+        snap = f"{pending_path}.merging.{os.getpid()}"
+        try:
+            os.replace(pending_path, snap)
+            snapshots.append((pending_path, snap))
+        except OSError:
+            return []
+
+    if not snapshots:
+        return []
+
+    snap_msgs: list[dict[str, Any]] = []
+    for _orig, snap in snapshots:
+        _, msgs = _read_queue_msgs(snap)
+        snap_msgs.extend(msgs)
+
+    proc_data, proc_msgs = _read_queue_msgs(processing_path)
+    merged: list[dict[str, Any]] = []
+    seen_ids: set[str] = set()
+    for msg in proc_msgs + snap_msgs:
+        mid = msg.get("message_id")
+        if mid is not None:
+            key = str(mid).strip()
+            if key in seen_ids:
+                continue
+            seen_ids.add(key)
+        merged.append(msg)
+
+    out_data = dict(proc_data) if isinstance(proc_data, dict) else {}
+    out_data["msgs"] = merged
+    try:
+        os.makedirs(os.path.dirname(os.path.abspath(processing_path)), exist_ok=True)
+        _atomic_write_json(processing_path, out_data)
+        try:
+            os.utime(processing_path, None)
+        except OSError:
+            pass
+    except Exception:
+        # Restore snapshots if merge write fails so no message is lost.
+        for orig, snap in snapshots:
+            if not os.path.exists(orig):
+                try:
+                    os.replace(snap, orig)
+                except OSError:
+                    pass
+        raise
+
+    for _orig, snap in snapshots:
+        try:
+            os.unlink(snap)
+        except OSError:
+            pass
+    return merged
+
+
 def mark_pending_processed(
     processing_path: str | None,
     pending_path: str | None,
@@ -635,6 +715,7 @@ def run_fast_reply(
                 effective_since = str(last_mid).strip()
         newer = find_newer_pending_messages(pend_file, since_id=effective_since, claimed_ids=claimed_ids)
         if newer:
+            merge_pending_into_processing(pend_file, proc_file)
             print(format_pending_messages(newer), flush=True)
             return EXIT_NEW_PENDING
 

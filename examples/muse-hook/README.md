@@ -18,12 +18,11 @@
              有新消息 │  先落盘，再 wake（附带裁剪后的 recent_chatlog 窗口）
                       ▼
         ilink-pending.json          ← 待处理队列（原子写入，断电不丢）
-                      │  worker 用 mv 原子认领 → ilink-processing.json
-                      ▼
+                      │  Hybrid 模式下 ilink-watch.sh 唤醒前自动原子 mv 认领 → ilink-processing.json
+                      ▼  （立即释放 pending，daemon 马上恢复长轮询）
               worker agent          ← 优先单次调用 fast_reply.py 原子完成
-                                      发前复查 + 脱敏 + 长连接发送 + 落盘记账；
-                                      超过 10 分钟没处理完的批次会被
-                                      脚本退回 pending 重新唤醒
+                                      发前复查（退出码 2 自动合并 pending→processing）+ 脱敏 + 长连接发送 + 落盘清理；
+                                      processing 超过 PROCESSING_STALE_SECONDS（默认 120s）由脚本兜底合并并重唤醒
 ```
 
 ## 为什么这么绕
