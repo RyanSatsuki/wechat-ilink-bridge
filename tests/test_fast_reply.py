@@ -403,7 +403,7 @@ class FastReplyTest(unittest.TestCase):
         with open(self.chatlog_path, "w", encoding="utf-8") as fh:
             fh.write(full_content)
 
-        # Default: CHATLOG_MAX_TURNS=8, CHATLOG_MAX_CHARS=300
+        # Default: CHATLOG_MAX_TURNS=8, CHATLOG_MAX_CHARS=800
         with mock.patch.dict(os.environ, {}, clear=False):
             os.environ.pop("CHATLOG_MAX_TURNS", None)
             os.environ.pop("CHATLOG_MAX_CHARS", None)
@@ -434,6 +434,129 @@ class FastReplyTest(unittest.TestCase):
 
         # Original disk file must remain completely unmodified!
         self.assertEqual(self._read_chatlog(), full_content)
+
+    def test_default_chatlog_max_chars_is_800(self):
+        self.assertEqual(fast_reply.DEFAULT_CHATLOG_MAX_CHARS, 800)
+        prefix_500 = "[2026-12-29 11:00] 我："
+        line_500 = prefix_500 + ("中" * (500 - len(prefix_500)))
+        self.assertEqual(len(line_500), 500)
+        prefix_950 = "[2026-12-29 11:01] 我："
+        line_950 = prefix_950 + ("文" * (950 - len(prefix_950)))
+        self.assertEqual(len(line_950), 950)
+
+        with open(self.chatlog_path, "w", encoding="utf-8") as fh:
+            fh.write(line_500 + "\n" + line_950 + "\n")
+
+        with mock.patch.dict(os.environ, {}, clear=False):
+            os.environ.pop("CHATLOG_MAX_TURNS", None)
+            os.environ.pop("CHATLOG_MAX_CHARS", None)
+            view = fast_reply.read_chatlog_window(self.chatlog_path)
+
+        self.assertEqual(len(view), 2)
+        # 500-char line must NOT be truncated.
+        self.assertEqual(view[0], line_500)
+        # 950-char line must be truncated to exactly 800 chars ending with "...".
+        self.assertEqual(len(view[1]), 800)
+        self.assertTrue(view[1].endswith("..."))
+        self.assertEqual(view[1], line_950[:797] + "...")
+
+    def test_async_send_with_empty_pending_and_no_since_runs_guard_and_chatlog(self):
+        srv = _KeepAliveServer()
+        self.addCleanup(srv.close)
+
+        # Simulate owner.json having only owner_ids (no owner_id key),
+        # no processing file, and an empty pending directory.
+        self._write_json(os.path.join(self.data_dir, "owner.json"), {"owner_ids": ["owner-1"]})
+        self._write_json(self.cfg_path, {
+            "enabled": True,
+            "mode": "redact",
+            "redact_placeholder": "[已脱敏]",
+            "blocked_keywords": ["PRIVATE_TOKEN"],
+            "blocked_regex": [],
+        })
+        empty_pending_dir = os.path.join(self.state_dir, "empty-pending-dir")
+        os.makedirs(empty_pending_dir, exist_ok=True)
+        self.assertFalse(os.path.exists(self.processing_path))
+
+        out_buf = io.StringIO()
+        with self.assertLogs("outbound_guard", level="WARNING"), contextlib.redirect_stdout(out_buf):
+            rc = fast_reply.run_fast_reply(
+                ["异步任务完成，凭证 PRIVATE_TOKEN", "结果已整理完毕"],
+                interval_ms=10,
+                pending_path=empty_pending_dir,
+                processing_path=self.processing_path,
+                base_url=srv.base_url,
+            )
+
+        self.assertEqual(rc, fast_reply.EXIT_OK)
+        self.assertIn("FAST_REPLY_OK:2", out_buf.getvalue())
+        self.assertEqual(len(srv.requests), 2)
+        # Multi-bubble async push still reuses one persistent Keep-Alive connection.
+        self.assertEqual(srv.connections_accepted, 1)
+        sent_texts = [
+            req[2]["msg"]["item_list"][0]["text_item"]["text"]
+            for req in srv.requests
+        ]
+        self.assertEqual(sent_texts, ["异步任务完成，凭证 [已脱敏]", "结果已整理完毕"])
+        # Target & cached context_token auto-resolved from owner.json + contacts.json.
+        self.assertEqual(srv.requests[0][2]["msg"]["to_user_id"], "owner-1")
+        self.assertEqual(srv.requests[0][2]["msg"]["context_token"], "ctx-1")
+        # Chatlog records only the sanitized output, never the raw keyword.
+        chatlog = self._read_chatlog()
+        self.assertIn("] 我：异步任务完成，凭证 [已脱敏]", chatlog)
+        self.assertIn("] 我：结果已整理完毕", chatlog)
+        self.assertNotIn("PRIVATE_TOKEN", chatlog)
+        # Empty pending directory remains untouched.
+        self.assertTrue(os.path.isdir(empty_pending_dir))
+
+    def test_async_send_without_since_blocks_when_pending_gets_new_message(self):
+        srv = _KeepAliveServer()
+        self.addCleanup(srv.close)
+
+        # No processing file and no --since, but a new unread message arrived in pending.
+        self.assertFalse(os.path.exists(self.processing_path))
+        self._write_json(self.pending_path, {
+            "msgs": [{
+                "message_id": 601,
+                "from_user_id": "owner-1",
+                "context_token": "ctx-601",
+                "kind": "text",
+                "text": "等等，先别发刚才那个，我改主意了",
+            }]
+        })
+
+        out_buf = io.StringIO()
+        with contextlib.redirect_stdout(out_buf):
+            rc = fast_reply.run_fast_reply(
+                ["异步任务结果已出炉"],
+                pending_path=self.pending_path,
+                processing_path=self.processing_path,
+                base_url=srv.base_url,
+            )
+
+        self.assertEqual(rc, fast_reply.EXIT_NEW_PENDING)
+        self.assertEqual(len(srv.requests), 0)
+        self.assertIn("NEW_PENDING_MESSAGES:1", out_buf.getvalue())
+        self.assertIn("我改主意了", out_buf.getvalue())
+        self.assertEqual(self._read_chatlog(), "")
+
+        # With --no-recheck, async push sends immediately WITHOUT deleting the unread pending msg.
+        out_buf2 = io.StringIO()
+        with contextlib.redirect_stdout(out_buf2):
+            rc2 = fast_reply.run_fast_reply(
+                ["紧急通知"],
+                no_recheck=True,
+                pending_path=self.pending_path,
+                processing_path=self.processing_path,
+                base_url=srv.base_url,
+            )
+        self.assertEqual(rc2, fast_reply.EXIT_OK)
+        self.assertEqual(len(srv.requests), 1)
+        self.assertTrue(os.path.isfile(self.pending_path))
+        with open(self.pending_path, "r", encoding="utf-8") as fh:
+            rem = json.load(fh)["msgs"]
+        self.assertEqual([m["message_id"] for m in rem], [601])
+
 
 
 @unittest.skipUnless(shutil.which("jq") and shutil.which("bash"), "needs bash + jq")

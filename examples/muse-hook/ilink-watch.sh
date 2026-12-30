@@ -171,9 +171,9 @@ chatlog_context_extra() {
   local cl="$BRIDGE/chatlog.md"
   [ -s "$cl" ] || return 0
   local max_turns="${CHATLOG_MAX_TURNS:-8}"
-  local max_chars="${CHATLOG_MAX_CHARS:-300}"
+  local max_chars="${CHATLOG_MAX_CHARS:-800}"
   case "$max_turns" in ''|*[!0-9]*) max_turns=8 ;; esac
-  case "$max_chars" in ''|*[!0-9]*) max_chars=300 ;; esac
+  case "$max_chars" in ''|*[!0-9]*) max_chars=800 ;; esac
   [ "$max_turns" -gt 0 ] || return 0
   local arr
   arr=$(jq -c -R -s --argjson mt "$max_turns" --argjson mc "$max_chars" '

@@ -18,7 +18,7 @@ Executes the full reply lifecycle inside one Python process:
      exits 3.
 
 Also provides a bounded read-only chatlog context view (--read-chatlog) driven
-by CHATLOG_MAX_TURNS (default 8) and CHATLOG_MAX_CHARS (default 300) without
+by CHATLOG_MAX_TURNS (default 8) and CHATLOG_MAX_CHARS (default 800) without
 modifying chatlog.md or monthly archives on disk.
 
 Exit codes:
@@ -57,7 +57,7 @@ EXIT_TIMEOUT_UNCONFIRMED = 3
 DEFAULT_BUBBLE_INTERVAL_MS = 250
 DEFAULT_SEND_TIMEOUT_SECS = 40.0
 DEFAULT_CHATLOG_MAX_TURNS = 8
-DEFAULT_CHATLOG_MAX_CHARS = 300
+DEFAULT_CHATLOG_MAX_CHARS = 800
 DEFAULT_BUBBLE_SPLIT_RE = re.compile(r"(?m)^[ \t]*\|\|\|[ \t]*$")
 
 
@@ -324,8 +324,9 @@ def mark_pending_processed(
             if m.get("message_id") is not None and str(m.get("message_id")).strip() not in handled
         ]
     else:
-        # No explicit baseline/ids provided: caller finished the whole pending batch.
-        remaining = []
+        # Async callback / proactive push without --since or claimed batch:
+        # silently skip pending cleanup so any newly arrived message is preserved.
+        return
 
     if not remaining:
         try:
@@ -562,6 +563,13 @@ def _resolve_target_and_ctx(
                 owner_data = json.load(fh)
             if isinstance(owner_data, dict):
                 resolved_to = owner_data.get("owner_id")
+                if not resolved_to:
+                    owner_ids = owner_data.get("owner_ids")
+                    if isinstance(owner_ids, list):
+                        for oid in owner_ids:
+                            if isinstance(oid, str) and oid.strip():
+                                resolved_to = oid.strip()
+                                break
         except Exception:
             pass
 
@@ -630,23 +638,21 @@ def run_fast_reply(
             print(format_pending_messages(newer), flush=True)
             return EXIT_NEW_PENDING
 
-    # Resolve context from processing batch (or pending batch if worker did not mv).
+    # Resolve context from processing batch (or pending batch up to --since if worker did not mv).
+    # For async callback / proactive pushes (no processing file and no --since), leave batch_msgs
+    # empty so unread messages in pending are never accidentally adopted or deleted.
     batch_msgs = proc_msgs
-    if not batch_msgs:
+    if not batch_msgs and since_id is not None and str(since_id).strip():
         _, pend_msgs = _read_queue_msgs(pend_file)
-        if since_id is not None and str(since_id).strip():
-            # Include messages up to since_id as the current batch context.
-            newer_set = {
-                str(m.get("message_id")).strip()
-                for m in find_newer_pending_messages(pend_file, since_id=since_id)
-                if m.get("message_id") is not None
-            }
-            batch_msgs = [
-                m for m in pend_msgs
-                if m.get("message_id") is None or str(m.get("message_id")).strip() not in newer_set
-            ]
-        else:
-            batch_msgs = pend_msgs
+        newer_set = {
+            str(m.get("message_id")).strip()
+            for m in find_newer_pending_messages(pend_file, since_id=since_id)
+            if m.get("message_id") is not None
+        }
+        batch_msgs = [
+            m for m in pend_msgs
+            if m.get("message_id") is None or str(m.get("message_id")).strip() not in newer_set
+        ]
 
     resolved_to, resolved_ctx = _resolve_target_and_ctx(to_user_id, context_token, batch_msgs)
     if not resolved_to:
@@ -900,7 +906,7 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--read-chatlog", action="store_true", help="Print bounded recent chatlog context window and exit")
     p.add_argument("--chatlog-file", default=None, help="Override chatlog.md path for --read-chatlog")
     p.add_argument("--max-turns", type=int, default=None, help="Override CHATLOG_MAX_TURNS (default: 8)")
-    p.add_argument("--max-chars", type=int, default=None, help="Override CHATLOG_MAX_CHARS (default: 300)")
+    p.add_argument("--max-chars", type=int, default=None, help="Override CHATLOG_MAX_CHARS (default: 800)")
     return p
 
 

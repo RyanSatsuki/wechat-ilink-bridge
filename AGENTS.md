@@ -157,11 +157,22 @@ contract:
     **not** retry (to prevent duplicate WeChat messages), has already
     logged `[SEND_TIMEOUT_UNCONFIRMED]` to `chatlog.md`, and marked the
     pending batch processed — do **not** manually resend.
+  - **Async callbacks & proactive pushes (empty `pending`)**: you can
+    also call `python3 fast_reply.py` without `--since` when `pending`
+    is empty (e.g. async task results or proactive notifications) — it
+    resolves the bound owner and cached `context_token` automatically,
+    still enforces `outbound_guard`, reuses one Keep-Alive connection
+    for multi-bubble sends, appends the sanitized reply to `chatlog.md`,
+    and silently skips queue cleanup when there is no pending batch. If
+    new unprocessed messages arrive in `pending` while an async task was
+    running (and `--no-recheck` was not passed), it still exits with
+    code `2` and prints those new messages so you can merge context
+    before sending.
 - **Bounded `chatlog` context on cold start**: use the trimmed
   `recent_chatlog` array already attached to the wake payload (or run
   `python3 fast_reply.py --read-chatlog`), controlled by
   `CHATLOG_MAX_TURNS` (default `8`) and `CHATLOG_MAX_CHARS` (default
-  `300`), rather than reading full untruncated `chatlog.md` lines.
+  `800`), rather than reading full untruncated `chatlog.md` lines.
 - Reply only to the owner. Enforcement is in code, not on you: `poll`
   only queues senders allowlisted in `owner.json` (`owner_ids`), so any
   batch you are woken with is already the owner's (possibly from one of
@@ -559,7 +570,7 @@ claim was wrong for these locks).
   into `chatlog-YYYY-MM.md` files and keeps current-month lines in place.
   On wakeup, prefer the trimmed `recent_chatlog` field in the hook wake
   payload or `python3 fast_reply.py --read-chatlog` (controlled by
-  `CHATLOG_MAX_TURNS`, default `8`, and `CHATLOG_MAX_CHARS`, default `300`)
+  `CHATLOG_MAX_TURNS`, default `8`, and `CHATLOG_MAX_CHARS`, default `800`)
   instead of loading full untruncated `chatlog.md` lines; trimming only
   affects the read view and never alters full `chatlog.md` or monthly
   archives. When replying via `fast_reply.py`, `chatlog.md` is appended
